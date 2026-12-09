@@ -62,6 +62,7 @@ ensureVp fpr = if present "build/vp" then Unit else buildVp fpr.
 buildVp : String -> Unit .
 buildVp fpr =
   _ = print "building build/vp with {fpr}";
+  _ = capture ["mkdir", "-p", "build"];  # fpr build does not make the output's directory
   _ = capture [fpr, "build", "src/main.fpr", "-o", "build/vp"];
   Unit.
 

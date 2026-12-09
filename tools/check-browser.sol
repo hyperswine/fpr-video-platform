@@ -69,6 +69,7 @@ argv =
    _ = needPlaywright Unit;
    fpr = setting "FPR" "fpr";
    _ = print "building build/vp and build/abr-vectors with {fpr}";
+   _ = capture ["mkdir", "-p", "build"];  # fpr build does not make the output's directory
    _ = capture [fpr, "build", "src/main.fpr", "-o", "build/vp"];
    _ = capture [fpr, "build", "tools/abr-vectors.fpr", "-o", "build/abr-vectors"];
    _ = writeNow "build/abr-vectors.json" (capture ["build/abr-vectors"]);

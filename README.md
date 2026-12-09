@@ -27,6 +27,10 @@ You need:
 From a fresh clone:
 
 ```bash
+mkdir -p build
+```
+
+```bash
 fpr build src/main.fpr -o build/vp
 ```
 
@@ -259,6 +263,13 @@ References are to the fprisc repository at v0.19.0.
 - **No output name in `fpr.toml`.** `sol-vm/Project.hs:169-170` lists the
   manifest's keys. `fpr build` names the binary after the project
   (`build/fpr-video-platform`), hence `fpr build src/main.fpr -o build/vp`.
+- **`fpr build -o DIR/NAME` does not make `DIR`.**
+  - `sol-vm/Build.hs:249-251` hands `-o` to the linker. It creates its cache
+    directories, but not the output's.
+  - In a fresh clone the build fails with `ld: open() failed ... for
+    'build/vp'` and `fpr build: cc failed`, which does not point at the
+    missing directory.
+  - Hence `mkdir -p build`, which the scripts do too.
 
 **Sharp edges:**
 
