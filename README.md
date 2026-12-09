@@ -301,6 +301,11 @@ References are to the fprisc repository at v0.19.0.
 
 ## Toolchains
 
-Everything builds and passes on FP-RISC 0.18.0 (the pin, and the fprmeta
-default) and on 0.19.0, including the browser check. No main-only feature is
-used. The repository is local; nothing has been pushed.
+Everything builds and passes on FP-RISC 0.18.0 (the pin) and on 0.19.0,
+including the browser check. No main-only feature is used.
+
+## Where it runs
+
+The repository is public at <https://github.com/hyperswine/fpr-video-platform>.
+A build of it, with the sample video, is served at
+<https://video.cswine.cloud/watch/sample>.
