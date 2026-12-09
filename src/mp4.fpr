@@ -121,9 +121,12 @@ audioTypes b from to = case descriptor b from to of
   | Ok (tag, s, e) ->
       if tag != 3 then Err "esds does not start with an ES descriptor"
       else
+        # ES_ID, then flags: a dependency (2 bytes), a URL (its length, then
+        # itself) and an OCR stream (2 bytes) follow when their bits are set
         flags = u8 b (s + 2);
-        skip = (if band flags 128 != 0 then 2 else 0)
-          + (if band flags 64 != 0 then 1 + u8 b (s + 3) else 0)
+        dependency = if band flags 128 != 0 then 2 else 0;
+        skip = dependency
+          + (if band flags 64 != 0 then 1 + u8 b (s + 3 + dependency) else 0)
           + (if band flags 32 != 0 then 2 else 0);
         case descriptor b (s + 3 + skip) e of
           Err why -> Err why

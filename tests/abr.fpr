@@ -1,0 +1,124 @@
+# Adaptive bitrate (design section 7.2): each rule on its own, then a replay
+# of reference network traces through a simulated player, checking the
+# rebuffer budget of section 7.3 (under 1%).
+Abr = use "../src/abr".
+Test = use "std/test".
+L = use "std/list".
+
+# the sample's ladder (tools/ingest.sol): (height, bit/s)
+ladder = [(240, 400000), (480, 1200000), (720, 3000000)].
+
+pick bufferMs samples viewportH current saveData = Abr.choose
+  { bufferMs = bufferMs, samples = samples, viewportH = viewportH, current = current, saveData = saveData } ladder.
+
+# ---- the replay ----------------------------------------------------------------------
+# A player that keeps up to goalMs of video ahead, fetches one 4 s segment at a
+# time in the rendition Abr.choose picks, and starts playing once a segment is
+# in. Time moves in 100 ms steps; a trace answers the link's bit/s at a time.
+# web/player.js keeps the same goal.
+
+segmentMs = 4000.
+stepMs = 100.
+goalMs = 30000.
+
+atLeast1 : Int -> Int .
+atLeast1 n = if n < 1 then 1 else n.
+
+# what a run reports: (rebuffer ms, startup ms, highest rendition, switches, played ms, ended at ms)
+replay : (Int -> Int) -> Int -> (Int, Int, Int, Int, Int, Int) .
+replay trace totalMs =
+  segments = totalMs / segmentMs;
+  start = { t = 0, buffer = 0, current = 0, left = 0, fetchBits = 0, fetchStart = 0, samples = Nil,
+            fetched = 0, played = 0, startup = 0 - 1, rebuffer = 0, switches = 0, top = 0 };
+  s = Sys.loop start (fn st ->
+    if st.played >= totalMs or st.t > 20 * totalMs then (False, st)
+    else (True, step trace segments st));
+  (s.rebuffer, s.startup, s.top, s.switches, s.played, s.t).
+
+step trace segments s =
+  bits = trace s.t * stepMs / 1000;
+  # the fetch in flight
+  a = if s.left > 0 and s.left <= bits then
+        { s | left = 0, buffer = s.buffer + segmentMs, fetched = s.fetched + 1,
+              samples = L.append s.samples [s.fetchBits * 1000 / atLeast1 (s.t + stepMs - s.fetchStart)] }
+      else if s.left > 0 then { s | left = s.left - bits }
+      else s;
+  # the next fetch, while there is room for it
+  b = if a.left == 0 and a.fetched < segments and a.buffer < goalMs then
+        next = pick a.buffer a.samples 720 a.current False;
+        size = Abr.bandwidthAt next ladder * segmentMs / 1000;
+        { a | current = next, left = size, fetchBits = size, fetchStart = a.t + stepMs,
+              switches = a.switches + (if next != a.current then 1 else 0),
+              top = if next > a.top then next else a.top }
+      else a;
+  # playback: starts with the first segment; an empty buffer after that is a stall
+  c = if b.startup < 0 and b.buffer >= segmentMs then { b | startup = b.t } else b;
+  d = if c.startup < 0 then c
+      else if c.buffer >= stepMs then { c | buffer = c.buffer - stepMs, played = c.played + stepMs }
+      else { c | rebuffer = c.rebuffer + stepMs };
+  { d | t = d.t + stepMs }.
+
+rebuffer r = case r of (x, _, _, _, _, _) -> x.
+startup r = case r of (_, x, _, _, _, _) -> x.
+top r = case r of (_, _, x, _, _, _) -> x.
+switches r = case r of (_, _, _, x, _, _) -> x.
+played r = case r of (_, _, _, _, x, _) -> x.
+
+# under 1% of the video's length stalled
+withinBudget totalMs r = played r == totalMs and rebuffer r * 100 < totalMs.
+
+# the reference traces: (name, bit/s at a time in ms)
+traces = [
+  ("steady 5 Mbit/s", fn t -> 5000000),
+  ("steady 1 Mbit/s", fn t -> 1000000),
+  ("6 Mbit/s, then 800 kbit/s from 40 s", fn t -> if t < 40000 then 6000000 else 800000),
+  ("3 and 1.5 Mbit/s, 10 s each", fn t -> if (t / 10000) % 2 == 0 then 3000000 else 1500000),
+  ("600 kbit/s, then 8 Mbit/s from 30 s", fn t -> if t < 30000 then 600000 else 8000000),
+  ("5 Mbit/s with 10 s at 200 kbit/s from 60 s", fn t -> if t >= 60000 and t < 70000 then 200000 else 5000000)].
+
+videoMs = 120000.
+
+main =
+  runs = L.map (fn nt -> case nt of (name, trace) -> (name, replay trace videoMs)) traces;
+  steady5 = replay (fn t -> 5000000) videoMs;
+  steady1 = replay (fn t -> 1000000) videoMs;
+  rampUp = replay (fn t -> if t < 30000 then 600000 else 8000000) videoMs;
+  starved = replay (fn t -> 300000) videoMs;
+  Test.run (L.append [
+    # the estimate: harmonic mean of the last five samples, times 0.8
+    Test.equal "no samples, no estimate" 0 (Abr.estimate Nil),
+    Test.equal "one sample" 800000 (Abr.estimate [1000000]),
+    Test.equal "harmonic mean of 1 and 4 Mbit/s, times 0.8" 1280000 (Abr.estimate [1000000, 4000000]),
+    Test.equal "only the last five count" 800000 (Abr.estimate [1, 1000000, 1000000, 1000000, 1000000, 1000000]),
+    Test.equal "a zero sample counts as 1 bit/s, not a division by zero" 0 (Abr.estimate [0]),
+    # the viewport cap
+    Test.equal "viewport 0: lowest" 0 (Abr.viewportCap 0 ladder),
+    Test.equal "viewport 200: lowest" 0 (Abr.viewportCap 200 ladder),
+    Test.equal "viewport 360: the 480 one" 1 (Abr.viewportCap 360 ladder),
+    Test.equal "viewport 720: the 720 one" 2 (Abr.viewportCap 720 ladder),
+    Test.equal "viewport 2160: the tallest" 2 (Abr.viewportCap 2160 ladder),
+    # the rules
+    Test.equal "starts at the lowest" 0 (pick 0 Nil 720 0 False),
+    Test.equal "up with over 10 s and an estimate that covers the next" 1 (pick 12000 [5000000, 5000000] 720 0 False),
+    Test.equal "one step at a time, though two are covered" 1 (pick 12000 [9000000] 720 0 False),
+    Test.equal "not up at 10 s exactly" 0 (pick 10000 [5000000] 720 0 False),
+    Test.equal "not up when the estimate falls short" 0 (pick 20000 [1000000] 720 0 False),
+    Test.equal "down with under 5 s, at least one step" 1 (pick 4000 [5000000] 720 2 False),
+    Test.equal "down to what the estimate covers" 0 (pick 8000 [600000] 720 2 False),
+    Test.equal "stays between 5 and 10 s when covered" 1 (pick 7000 [2000000] 720 1 False),
+    Test.equal "stays when there are no samples yet" 1 (pick 1000 Nil 720 1 False),
+    Test.equal "never taller than the viewport needs" 1 (pick 20000 [9000000] 360 2 False),
+    Test.equal "Save-Data caps at the second" 1 (pick 20000 [90000000] 1080 1 True),
+    Test.equal "Save-Data still allows the first step up" 1 (pick 20000 [90000000] 1080 0 True),
+    Test.equal "an empty ladder answers 0" 0 (Abr.choose { bufferMs = 0, samples = Nil, viewportH = 0, current = 3, saveData = False } Nil),
+    Test.equal "a current past the ladder comes back to it" 2 (pick 6000 [9000000] 720 7 False),
+    # the replay
+    Test.equal "steady 5 Mbit/s reaches the top" 2 (top steady5),
+    Test.that "steady 5 Mbit/s: two switches up, none back ({switches steady5})" (switches steady5 == 2),
+    Test.that "first segment within 1 s at 5 Mbit/s ({startup steady5} ms)" (startup steady5 <= 1000),
+    Test.equal "steady 1 Mbit/s stays at the lowest" 0 (top steady1),
+    Test.equal "a link that improves is used" 2 (top rampUp),
+    # the control: the replay can stall, so its zero stalls above mean something
+    Test.that "a link below the lowest rendition stalls ({rebuffer starved} ms)" (rebuffer starved > 0 and played starved == videoMs)]
+    (L.map (fn run -> case run of (name, r) ->
+      Test.that "rebuffer under 1%: {name} (stalled {rebuffer r} ms of {videoMs}, {switches r} switches)" (withinBudget videoMs r)) runs)).

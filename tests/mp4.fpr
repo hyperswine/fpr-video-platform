@@ -1,0 +1,112 @@
+# The init-segment probe, on boxes built here byte by byte: the codec strings
+# HLS and MediaSource need, the picture and audio fields, the box-size forms
+# (32-bit, 64-bit, to the end), and refusals of damaged or foreign input.
+Mp4 = use "../src/mp4".
+Test = use "std/test".
+S = use "std/string".
+
+# ---- building boxes --------------------------------------------------------------------
+
+be16 : Int -> String .
+be16 n = strJoin "" [chr ((n / 256) % 256), chr (n % 256)].
+
+be32 : Int -> String .
+be32 n = strJoin "" [chr ((n / 16777216) % 256), chr ((n / 65536) % 256), chr ((n / 256) % 256), chr (n % 256)].
+
+zeros : Int -> String .
+zeros n = S.repeat n (chr 0).
+
+box : String -> String -> String .
+box kind payload = strJoin "" [be32 (8 + strlen payload), kind, payload].
+
+# a full box: version 0 and no flags before the payload
+full : String -> String -> String .
+full kind payload = box kind (strcat (be32 0) payload).
+
+# a box with a 64-bit size
+box64 : String -> String -> String .
+box64 kind payload = strJoin "" [be32 1, kind, be32 0, be32 (16 + strlen payload), payload].
+
+# a box whose size is 0: it runs to the end of what holds it
+boxToEnd : String -> String -> String .
+boxToEnd kind payload = strJoin "" [be32 0, kind, payload].
+
+ftyp = box "ftyp" (strJoin "" ["iso6", be32 512, "iso6", "cmfc", "avc1", "mp41"]).
+
+# moov > trak > mdia > minf > stbl > stsd, with siblings the walk must pass over
+moovWith : String -> String .
+moovWith entry =
+  stbl = box "stbl" (strcat (full "stsd" (strcat (be32 1) entry)) (full "stts" (be32 0)));
+  minf = box "minf" (strcat (full "vmhd" (zeros 8)) stbl);
+  mdia = box "mdia" (strJoin "" [full "mdhd" (zeros 20), full "hdlr" (zeros 20), minf]);
+  box "moov" (strcat (full "mvhd" (zeros 96)) (box "trak" (strcat (full "tkhd" (zeros 80)) mdia))).
+
+# VisualSampleEntry fields (ISO 14496-12 12.1.3), then its boxes
+visual : String -> Int -> Int -> String -> String .
+visual kind w h boxes = box kind (strJoin "" [zeros 6, be16 1, zeros 16, be16 w, be16 h,
+  be32 4718592, be32 4718592, be32 0, be16 1, zeros 32, be16 24, be16 65535, boxes]).
+
+avcC : Int -> Int -> Int -> Int -> String .
+avcC version profile compat level = box "avcC" (strJoin "" [chr version, chr profile, chr compat, chr level,
+  chr 255, chr 225, be16 4, "SPS!", chr 1, be16 2, "PS"]).
+
+# AudioSampleEntry fields, then its boxes
+audio : Int -> Int -> String -> String .
+audio channels rate boxes = box "mp4a" (strJoin "" [zeros 6, be16 1, zeros 8, be16 channels, be16 16,
+  be16 0, be16 0, be32 (rate * 65536), boxes]).
+
+# a descriptor with a one-byte length, and with the four-byte form ffmpeg writes
+desc : Int -> String -> String .
+desc tag contents = strJoin "" [chr tag, chr (strlen contents), contents].
+descLong : Int -> String -> String .
+descLong tag contents = strJoin "" [chr tag, chr 128, chr 128, chr 128, chr (strlen contents), contents].
+
+# esds: ES descriptor (ES_ID, flags, extras) > decoder config (object type,
+# stream type, buffer, bit rates) > audio specific config; then SL config
+esds : (Int -> String -> String) -> String -> Int -> String -> String .
+esds d esExtras oti asc = full "esds" (d 3 (strJoin "" [be16 1, esExtras,
+  d 4 (strJoin "" [chr oti, chr 21, zeros 3, be32 128000, be32 128000, d 5 asc]),
+  d 6 (chr 2)])).
+
+videoInit = strcat ftyp (moovWith (visual "avc1" 1280 720 (avcC 1 100 0 31))).
+# AAC-LC (object type 2), 48 kHz, stereo
+aacLc = strJoin "" [chr 17, chr 144].
+audioInit = strcat ftyp (moovWith (audio 2 48000 (esds descLong (chr 0) 64 aacLc))).
+
+probed r = case r of
+    Ok t -> "{t.kind} {t.codecs} {t.width}x{t.height} {t.channels}ch {t.rate}Hz"
+  | Err why -> "error: {why}".
+
+refusal r = case r of Ok _ -> "accepted" | Err why -> why.
+
+main = Test.run [
+  Test.equal "H.264 High 3.1, 1280x720" "video avc1.64001f 1280x720 0ch 0Hz" (probed (Mp4.probe videoInit)),
+  Test.equal "constrained baseline, avc3" "video avc3.42c01e 640x360 0ch 0Hz"
+    (probed (Mp4.probe (moovWith (visual "avc3" 640 360 (strcat (box "btrt" (zeros 12)) (avcC 1 66 192 30)))))),
+  Test.equal "AAC-LC stereo 48 kHz" "audio mp4a.40.2 0x0 2ch 48000Hz" (probed (Mp4.probe audioInit)),
+  Test.equal "one-byte descriptor lengths" "audio mp4a.40.2 0x0 1ch 44100Hz"
+    (probed (Mp4.probe (moovWith (audio 1 44100 (esds desc (chr 0) 64 aacLc))))),
+  Test.equal "an escaped audio object type (31 + 6 bits)" "audio mp4a.40.42 0x0 2ch 48000Hz"
+    (probed (Mp4.probe (moovWith (audio 2 48000 (esds desc (chr 0) 64 (strJoin "" [chr 249, chr 64])))))),
+  Test.equal "ES descriptor with a dependency and a URL" "audio mp4a.40.2 0x0 2ch 48000Hz"
+    (probed (Mp4.probe (moovWith (audio 2 48000 (esds desc (strJoin "" [chr 192, be16 7, chr 3, "abc"]) 64 aacLc))))),
+  Test.equal "ES descriptor with an OCR stream" "audio mp4a.40.2 0x0 2ch 48000Hz"
+    (probed (Mp4.probe (moovWith (audio 2 48000 (esds desc (strJoin "" [chr 32, be16 9]) 64 aacLc))))),
+  Test.equal "a 64-bit box size" "video avc1.64001f 1280x720 0ch 0Hz"
+    (probed (Mp4.probe (strcat ftyp (box64 "moov" (S.dropLeft 8 (moovWith (visual "avc1" 1280 720 (avcC 1 100 0 31)))))))),
+  Test.equal "a box that runs to the end" "video avc1.64001f 1280x720 0ch 0Hz"
+    (probed (Mp4.probe (strcat ftyp (boxToEnd "moov" (S.dropLeft 8 (moovWith (visual "avc1" 1280 720 (avcC 1 100 0 31)))))))),
+  # refusals
+  Test.equal "no moov" "no moov box" (refusal (Mp4.probe ftyp)),
+  Test.equal "cut off" True (S.contains "impossible size" (refusal (Mp4.probe (S.left (strlen videoInit - 10) videoInit)))),
+  Test.equal "a box smaller than its header" True
+    (S.contains "impossible size" (refusal (Mp4.probe (strcat (strJoin "" [be32 4, "free"]) videoInit)))),
+  Test.equal "a header cut off" True (S.contains "cut off" (refusal (Mp4.probe (strcat videoInit (zeros 5))))),
+  Test.equal "not H.264 or AAC" "unsupported sample entry hev1 (this profile is H.264 and AAC)"
+    (refusal (Mp4.probe (moovWith (visual "hev1" 1920 1080 (box "hvcC" (zeros 23)))))),
+  Test.equal "avcC version 2" "avcC version 2 is not 1" (refusal (Mp4.probe (moovWith (visual "avc1" 1280 720 (avcC 2 100 0 31))))),
+  Test.equal "no avcC" "no avcC box" (refusal (Mp4.probe (moovWith (visual "avc1" 1280 720 (box "pasp" (zeros 8)))))),
+  Test.equal "an empty stsd" "stsd has no sample entry" (refusal (Mp4.probe (moovWith ""))),
+  Test.equal "a descriptor past its box" True
+    (S.contains "runs past its box" (refusal (Mp4.probe (moovWith (audio 2 48000 (full "esds" (strJoin "" [chr 3, chr 100, be16 1])))))))
+  ].
