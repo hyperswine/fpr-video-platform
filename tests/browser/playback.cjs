@@ -14,6 +14,12 @@
 //   - every transition the player made is one machine.fpr's table has
 // and once: web/player.js's choose() against abr.fpr's on every vector.
 //
+// The budgets bind the engine the page picks in this browser when no ?engine=
+// asks: the MSE player wherever MSE can play the stream, so MSE in Chromium.
+// The other engine is measured the same way, and its misses are reported for
+// information: no viewer of this browser gets it. Every other check applies
+// to both engines.
+//
 // A miss fails the check unless KNOWN lists it, with its reason; known misses
 // are printed on every run all the same.
 //
@@ -35,14 +41,9 @@ const LATENCY_MS = 20;  // added to every request
 const BUDGET = { posterMs: 200, firstFrameMs: 1000, seekMs: 1500, ackMs: 50 };
 const SEEK_TO = 24;     // s: well past what a second of playback has fetched
 
-// Misses this check knows of and does not fail on. Each is an open decision
-// in the README; delete the entry to make the check strict again.
-const KNOWN = [
-  {
-    engine: 'native', budget: 'seekMs',
-    why: "Chromium's own HLS moves up to 720p on a seek and fetches that 1.2 MB segment, then the audio, one after the other",
-  },
-];
+// Misses this check knows of and does not fail on, each with its reason, as
+// { engine, budget, why }: each one an open decision in the README. None now.
+const KNOWN = [];
 
 const median = (xs) => {
   const s = xs.filter((x) => typeof x === 'number').sort((a, b) => a - b);
@@ -86,6 +87,18 @@ async function navigation(browser) {
   const warm = await visit();
   await context.close();
   return { coldMs: cold.ms, warmMs: warm.ms, element: warm.element, coldElement: cold.element };
+}
+
+// the engine the watch page picks in this browser when no ?engine= asks
+async function defaultEngine(browser) {
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await page.goto(`${base}/watch/${VIDEO}`, { waitUntil: 'load' });
+    return await page.evaluate(() => vpPlayer.engineName);
+  } finally {
+    await context.close();
+  }
 }
 
 async function once(browser, engine) {
@@ -162,15 +175,20 @@ async function once(browser, engine) {
 (async () => {
   const vectors = JSON.parse(fs.readFileSync(vectorsPath, 'utf8'));
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || undefined });
-  const results = { browser: browser.version(), rate: RATE, latencyMs: LATENCY_MS, runs: RUNS, budget: BUDGET, navigation: null, engines: {}, abr: null };
+  const results = { browser: browser.version(), rate: RATE, latencyMs: LATENCY_MS, runs: RUNS, budget: BUDGET, defaultEngine: null, navigation: null, engines: {}, abr: null };
   const failures = [];
   const known = [];
+  const info = [];
   const miss = (engine, budget, text) => {
     const k = KNOWN.find((x) => x.engine === engine && x.budget === budget);
     if (k) known.push(`${text}; known: ${k.why}`);
     else failures.push(text);
   };
+  // a budget binds the engine this browser's viewers get; the other's misses are reported
+  const over = (engine, budget, text) => (engine === results.defaultEngine ? miss(engine, budget, text) : info.push(text));
   try {
+    results.defaultEngine = await defaultEngine(browser);
+    if (results.defaultEngine !== 'mse') failures.push(`the page picked the ${results.defaultEngine} engine by default; the MSE player comes first where MSE can play the stream`);
     results.navigation = await navigation(browser);
     if (results.navigation.element !== 'vp-poster' || results.navigation.coldElement !== 'vp-poster') {
       failures.push(`navigation: the poster was not painted as the largest thing (${results.navigation.coldElement}, ${results.navigation.element})`);
@@ -197,16 +215,16 @@ async function once(browser, engine) {
         if (r.errors.length || r.problems.length) failures.push(`${engine}: ${JSON.stringify(r.errors.concat(r.problems))}`);
         if (r.strays.length) failures.push(`${engine}: transitions not in the table: ${r.strays.join(', ')}`);
         if (!r.posterFirst || !r.posterGone) failures.push(`${engine}: the poster should show until the first frame (${r.posterFirst}, ${r.posterGone})`);
-        if (r.slowestAck.ms > BUDGET.ackMs) miss(engine, 'ackMs', `${engine}: the ${r.slowestAck.input} input took ${round(r.slowestAck.ms)} ms to acknowledge (budget ${BUDGET.ackMs})`);
-        if (r.stallMs > 0) miss(engine, 'stall', `${engine}: playback stalled for ${round(r.stallMs)} ms on a link it should not stall on`);
+        if (r.slowestAck.ms > BUDGET.ackMs) over(engine, 'ackMs', `${engine}: the ${r.slowestAck.input} input took ${round(r.slowestAck.ms)} ms to acknowledge (budget ${BUDGET.ackMs})`);
+        if (r.stallMs > 0) over(engine, 'stall', `${engine}: playback stalled for ${round(r.stallMs)} ms on a link it should not stall on`);
         if (r.seekAlreadyFetched) failures.push(`${engine}: the seek landed in media already fetched, so it measured nothing`);
         if (engine === 'mse' && !r.verified) failures.push('mse: objects were not checked against their hashes');
       }
       const first = median(runs.map((r) => r.firstFrameMs));
       const seek = median(runs.map((r) => r.seekMs));
       results.engines[engine] = { firstFrameMs: first, seekMs: seek, runs };
-      if (!(first <= BUDGET.firstFrameMs)) miss(engine, 'firstFrameMs', `${engine}: play to first frame took ${round(first)} ms (budget ${BUDGET.firstFrameMs})`);
-      if (!(seek <= BUDGET.seekMs)) miss(engine, 'seekMs', `${engine}: seek to playing took ${round(seek)} ms (budget ${BUDGET.seekMs})`);
+      if (!(first <= BUDGET.firstFrameMs)) over(engine, 'firstFrameMs', `${engine}: play to first frame took ${round(first)} ms (budget ${BUDGET.firstFrameMs})`);
+      if (!(seek <= BUDGET.seekMs)) over(engine, 'seekMs', `${engine}: seek to playing took ${round(seek)} ms (budget ${BUDGET.seekMs})`);
     }
   } finally {
     await browser.close();
@@ -215,6 +233,7 @@ async function once(browser, engine) {
   const line = (cells) => cells.map((c, i) => String(c).padEnd(i === 0 ? 8 : 24)).join('');
   console.log(`Chromium ${results.browser}, ${RATE / 1e6} Mbit/s with ${LATENCY_MS} ms added to each request`);
   console.log(`navigation to the poster: ${round(results.navigation.warmMs)} ms with a warm cache (budget ${BUDGET.posterMs}), ${round(results.navigation.coldMs)} ms cold`);
+  console.log(`the page picks ${results.defaultEngine} here: the budgets bind it, and the other engine is measured for information`);
   console.log(`${RUNS} cold runs per engine: the median, then each run in brackets`);
   console.log(line(['engine', 'play -> first frame', 'seek -> playing', 'slowest input', 'stalls', 'switches']));
   for (const [engine, e] of Object.entries(results.engines)) {
@@ -229,8 +248,10 @@ async function once(browser, engine) {
   console.log(line(['budget', `${BUDGET.firstFrameMs} ms`, `${BUDGET.seekMs} ms`, `${BUDGET.ackMs} ms`, '0 ms', '']));
   console.log(`ABR: player.js and abr.fpr agree on ${results.abr.cases - results.abr.differ.length} of ${results.abr.cases} cases`);
   results.known = known;
+  results.info = info;
   results.failures = failures;
   if (resultsPath) fs.writeFileSync(resultsPath, JSON.stringify(results, null, 2) + '\n');
+  for (const t of info) console.log(`FOR INFORMATION ${t}: not the engine this browser's viewers get`);
   for (const k of known) console.log(`KNOWN MISS ${k}`);
   if (failures.length) {
     console.log(`FAIL\n  ${failures.join('\n  ')}`);

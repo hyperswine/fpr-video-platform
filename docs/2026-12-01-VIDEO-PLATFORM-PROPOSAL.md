@@ -17,8 +17,8 @@ Kept current. Last revised 10 Dec 2026.
   made by `tools/ingest.sol` from a generated test pattern, sits in a
   content-addressed store. The FP-RISC origin serves it with Range,
   conditional requests and keep-alive. The watch page's player has the state
-  machine of 7.1, uses native HLS or a small MSE player, and uses the ABR
-  function of 7.2. There are tests, plus a browser check of the 7.3 budgets.
+  machine of 7.1, uses a small MSE player (or native HLS where MSE cannot
+  play the stream), and uses the ABR function of 7.2. There are tests, plus a browser check of the 7.3 budgets.
   What was built and decided, and what was measured:
   [2026-12-10-MILESTONE-1.md](2026-12-10-MILESTONE-1.md). How to run it:
   [../README.md](../README.md).
@@ -31,12 +31,16 @@ Kept current. Last revised 10 Dec 2026.
     within 17 ms);
   - the poster painted 12 ms after navigation with a warm cache;
   - no stalls.
-- **Over budget, open:** Chromium's own HLS seeks in 2.5 s against the 1.5 s
-  budget. On a seek its ABR moves up to 720p, and it fetches that segment and
-  the audio one after the other. Section 2's "native HLS where available"
-  hands that player to every Chrome viewer.
-  Whether to keep that rule is the owner's decision (README, "Open
-  decisions"); until then the browser check lists this as a known miss.
+- **Decided 10 Dec 2026: the MSE player comes first.**
+  - Chromium's own HLS seeks in 2.5 s against the 1.5 s budget. On a seek its
+    ABR moves up to 720p, and it fetches that segment and the audio one after
+    the other.
+  - Section 2's "native HLS where available" handed that player to every
+    Chrome viewer.
+  - The page now uses the MSE player wherever the browser's MSE can play the
+    stream, and native HLS only where it cannot. This supersedes section 2's
+    rule; [2026-12-10-MILESTONE-1.md](2026-12-10-MILESTONE-1.md) records the
+    decision.
 - **Not yet built:**
   - Seek preview thumbnails. 7.3's 50 ms row needs the sprite sheet of 4.1;
     that is milestone 2.

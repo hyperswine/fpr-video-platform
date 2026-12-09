@@ -423,10 +423,20 @@ class NativeEngine {
   close() {}
 }
 
-function pickEngine(video) {
+// Section 4.1's format at its largest rung: H.264 High at level 4.0 (1080p)
+// and AAC-LC. A browser whose MSE plays these plays every rung.
+const FORMAT = ['video/mp4; codecs="avc1.640028"', 'audio/mp4; codecs="mp4a.40.2"'];
+
+// The MSE player wherever this browser's MSE (or ManagedMediaSource) can play
+// the format, and the browser's own HLS only where it cannot. The MSE player
+// meets section 7.3's budgets. Chromium's own HLS moves up to 720p on a seek,
+// misses the seek budget, and cannot be steered from the page (the owner's
+// decision of 10 Dec 2026: docs/2026-12-10-MILESTONE-1.md).
+// ?engine=mse or ?engine=native picks one.
+function pickEngine() {
   const asked = new URLSearchParams(location.search).get('engine');
   if (asked === 'mse' || asked === 'native') return asked;
-  return video.canPlayType('application/vnd.apple.mpegurl') ? 'native' : 'mse';
+  return MediaSourceClass && FORMAT.every((t) => MediaSourceClass.isTypeSupported(t)) ? 'mse' : 'native';
 }
 
 // ---- the player ------------------------------------------------------------------------------
@@ -464,7 +474,7 @@ class Player {
     this.message = root.querySelector('.vp-message');
     this.spinTimer = 0;
     this.pointer = null;
-    this.engineName = pickEngine(this.video);
+    this.engineName = pickEngine();
     this.engine = this.engineName === 'mse' ? new MseEngine(this) : new NativeEngine(this);
     this.metrics = {
       engine: this.engineName, verified: this.engineName === 'mse' && canVerify,

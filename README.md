@@ -12,8 +12,8 @@ What exists now is milestone 1, **static playback**:
   and keep-alive.
 - **Sample video.** A Sol script makes it from a generated test pattern.
 - **Watch page.** The player runs the design's state machine, plays through
-  native HLS or a small MSE player, and picks renditions with a pure ABR
-  function.
+  a small MSE player (or the browser's own HLS where MSE cannot play the
+  stream), and picks renditions with a pure ABR function.
 - **Checks.** Tests, plus a browser check of the timing budgets.
 
 ## Quick start
@@ -49,8 +49,9 @@ Then open <http://127.0.0.1:8080/watch/sample> (the index is `/`).
   stores nothing new. Options: `--root=`, `--id=`, `--title=`,
   `--seconds=`, `--keep-work`.
 - `vp serve` serves `data/` and the player in `web/`.
-- The page uses the browser's own HLS where it has one, otherwise the MSE
-  player. Add `?engine=mse` or `?engine=native` to choose.
+- The page uses the MSE player wherever the browser's MSE can play the
+  stream, and the browser's own HLS otherwise. Add `?engine=mse` or
+  `?engine=native` to choose.
 
 The `vp` command:
 
@@ -135,21 +136,26 @@ export CHROME_BIN=$HOME/Library/Caches/ms-playwright/chromium_headless_shell-122
 
 It builds `vp`, serves the store on a free port and plays the video in
 headless Chromium over an emulated 5 Mbit/s link with 20 ms added to each
-request. It checks section 7.3's budgets for both engines:
+request. It checks section 7.3's budgets on the engine the page picks in
+Chromium, which is the MSE player:
 
 - navigation to the poster with a warm cache;
 - play to first frame;
 - seek to playing frames;
-- every input's acknowledgement.
+- every input's acknowledgement;
+- no stalls.
 
-It also checks for stalls, the end and replay, a keyboard pause, every
-transition against `src/machine.fpr`, and that `web/player.js`'s `choose()`
-answers what `src/abr.fpr` does on 516 cases. Options: `--root=`,
-`--video=`, `--runs=` (default 3). Results go to `build/browser-check.json`.
+Chromium's own HLS is measured the same way. Its misses are printed for
+information, since no Chromium viewer gets it. On both engines the check
+also covers the end and replay, a keyboard pause and every transition
+against `src/machine.fpr`. Once, it checks that `web/player.js`'s
+`choose()` answers what `src/abr.fpr` does on 516 cases. Options:
+`--root=`, `--video=`, `--runs=` (default 3). Results go to
+`build/browser-check.json`.
 
 A missed budget fails the check unless the `KNOWN` list in
 `tests/browser/playback.cjs` names it with a reason; known misses are printed
-on every run. One is listed: Chromium's own HLS seek (see "Open decisions").
+on every run. None is listed.
 
 ## Milestone 1: what it covers and what is left
 
@@ -159,8 +165,9 @@ on every run. One is listed: Chromium's own HLS seek (see "Open decisions").
 - the origin, with the cache headers of 4.2;
 - the sample's renditions, playlists, progressive MP4, poster and pointer
   (4.1);
-- the player: state machine (7.1), native HLS or MSE, ABR (7.2), and hash
-  checks of every object it fetches (4.3);
+- the player: state machine (7.1); the MSE player, or native HLS where MSE
+  cannot play the stream; ABR (7.2); and hash checks of every object it
+  fetches (4.3);
 - the budgets of 7.3, except the two below.
 
 [docs/2026-12-10-MILESTONE-1.md](docs/2026-12-10-MILESTONE-1.md) has the
@@ -168,7 +175,7 @@ details, the decisions taken while building, and the measurements.
 
 Measured in headless Chromium 149 at 5 Mbit/s:
 
-| | MSE player | Chromium's own HLS | budget |
+| | MSE player | Chromium's own HLS (for information) | budget |
 |---|---|---|---|
 | play to first frame | 0.67 s | 0.90 s | 1 s |
 | seek to playing frames | 0.67 s | 2.5 s | 1.5 s |
@@ -189,25 +196,25 @@ Measured in headless Chromium 149 at 5 Mbit/s:
 - **Safari is untested.** Playwright's WebKit is not installed here.
 - **Milestones 2 to 8.**
 
-## Open decisions
+## Decisions
 
-**Native HLS in Chrome.**
+**The MSE player comes first** (the owner's decision, 10 Dec 2026).
 
-- The problem:
-  - Section 2 says "native HLS where available". Chrome now has native HLS,
-    so every Chrome viewer gets Chromium's player.
-  - On a seek, that player moves up to 720p when its estimate allows, then
-    fetches the playlist, the 1.2 MB segment and the audio one after
-    another. That is 2.5 s against the 1.5 s budget.
-  - The page cannot steer that player. The MSE player seeks in 0.7 s.
-- The options:
-  1. Keep the rule and accept the miss for Chrome.
-  2. Prefer the MSE player wherever MSE (or ManagedMediaSource) can play the
-     codecs, and use native HLS only where it cannot (older iPhones).
-  3. Shorten segments to 2 s, which changes 4.1.
-- **My recommendation is option 2.** Section 1 makes the budgets the goal,
-  and the MSE player meets them. The change is one line in `pickEngine` in
-  `web/player.js`, plus deleting the `KNOWN` entry.
+- Section 2 says "native HLS where available". Chrome now has native HLS,
+  so that rule handed every Chrome viewer Chromium's player.
+- On a seek, that player moves up to 720p when its estimate allows, then
+  fetches the playlist, the 1.2 MB segment and the audio one after another.
+  That is 2.5 s against the 1.5 s budget, and the page cannot steer it. The
+  MSE player seeks in 0.7 s.
+- So `pickEngine` in `web/player.js` picks the MSE player wherever the
+  browser's MSE, or ManagedMediaSource, can play section 4.1's format. The
+  browser's own HLS is used only where neither can, as on iPhones before
+  iOS 17.1.
+- Desktop Safari has MSE, so it gets the MSE player too. Safari is untested
+  either way.
+- This supersedes section 2's rule.
+  [docs/2026-12-10-MILESTONE-1.md](docs/2026-12-10-MILESTONE-1.md) records
+  it.
 
 ## FP-RISC and std gaps hit
 
