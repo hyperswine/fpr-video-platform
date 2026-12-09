@@ -1,0 +1,18 @@
+# fpr.toml -- the video platform's origin and tools
+# (docs/2026-12-01-VIDEO-PLATFORM-PROPOSAL.md; the project format is
+# docs/archive/2026-10-31-PROJECT-WORKFLOW.md in the fprisc repo)
+manifest = 1
+
+[project]
+name = "fpr-video-platform"
+version = "0.1.0"
+kind = "service"        # cli | service | sol
+entry = "src/main.fpr"
+
+[toolchain]
+fpr = "0.18.0"          # this fpr or a later compatible one; main (0.19.0-dev) also builds it
+
+[target]
+name = "host"
+
+[dependencies]

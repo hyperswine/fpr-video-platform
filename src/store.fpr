@@ -1,0 +1,161 @@
+# store.fpr -- the object store: content-addressed, append-only, on disk.
+#
+#   Store = use "store".
+#   case Store.open "data" of
+#       Ok s -> Store.putFile s O.None "poster.jpg"     # Ok "9f86d0..." (its SHA-256)
+#     | Err why -> ...
+#
+# Layout under the root directory:
+#
+#   objects/ab/abcdef0123...   one file per object, named by the SHA-256 of
+#                              its bytes (64 lower-case hex digits); the first
+#                              two digits fan the names out over directories
+#   tmp/                       writes in progress, renamed into place
+#
+# A write copies the bytes into tmp/ while hashing them, then compares the
+# hash with the one the caller expected (if it named one) and refuses the
+# write when they differ. Only a write whose hash is known and checked is
+# renamed into objects/, so a name never points at other bytes. Nothing in
+# this module replaces or deletes an object: writing bytes that are already
+# stored finds them and keeps the first copy (append-only).
+#
+# Durability: std/file has no fsync, so a machine crash soon after a write can
+# leave a short object behind on some file systems. A second write of the same
+# bytes notices a size that differs and says so; `verify` re-reads and
+# re-hashes. (README.md lists this under the FP-RISC gaps.)
+
+F = use "std/file".
+ST = use "std/stream".
+D = use "std/digest".
+P = use "std/path".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+
+Store = Type (Store String).
+
+root : Store -> String .
+root s = case s of Store r -> r.
+
+# open (and create, if missing) a store rooted at `dir`
+open : String -> Result Store String .
+open dir = case F.create (P.join dir "objects") of
+    Err why -> Err "cannot create {dir}/objects: {why}"
+  | Ok _ -> (case F.create (P.join dir "tmp") of
+      Err why -> Err "cannot create {dir}/tmp: {why}"
+    | Ok _ -> Ok (Store dir)).
+
+# ---- names -------------------------------------------------------------------------
+
+isHexDigit : Int -> Bool .
+isHexDigit c = (c >= 48 and c <= 57) or (c >= 97 and c <= 102).
+
+# a SHA-256 as this store spells it: exactly 64 lower-case hex digits
+validHash : String -> Bool .
+validHash h = strlen h == 64 and S.allChars isHexDigit h.
+
+objectPath : Store -> String -> String .
+objectPath s h = P.join (P.join (P.join (root s) "objects") (substr h 0 2)) h.
+
+has : Store -> String -> Bool .
+has s h = validHash h and F.isFile (objectPath s h).
+
+# the object's size in bytes
+size : Store -> String -> Result Int String .
+size s h = if validHash h then F.size (objectPath s h) else Err "not an object name: {h}".
+
+# ---- writing -----------------------------------------------------------------------
+
+# the expectation a write is checked against
+expectation : O.Option String -> String -> Result String String .
+expectation expected got = case expected of
+    O.None -> Ok got
+  | O.Some want ->
+      if not (validHash want) then Err "not an object name: {want}"
+      else if want == got then Ok got
+      else Err "hash mismatch: expected {want}, the bytes hash to {got}".
+
+# put bytes held in memory; answers their name
+putBytes : Store -> O.Option String -> String -> Result String String .
+putBytes s expected bytes = case expectation expected (D.sha256 bytes) of
+    Err why -> Err why
+  | Ok h ->
+      if has s h then sameSize s h (strlen bytes)
+      else
+        tmp = P.join (P.join (root s) "tmp") "{h}.{Sys.timeUs Unit}";
+        case F.writeText tmp bytes of
+          Err why -> Err "cannot write {tmp}: {why}"
+        | Ok _ -> settle s h (strlen bytes) tmp.
+
+# put the bytes of a file, streamed: a file of any size costs one read at a time
+putFile : Store -> O.Option String -> String -> Result String String .
+putFile s expected path =
+  tmp = P.join (P.join (root s) "tmp") "in.{Sys.timeUs Unit}.{D.sha256 path}";
+  case copyHashing path tmp of
+    Err why -> _ = F.remove tmp; Err why
+  | Ok (got, n) -> (case expectation expected got of
+      Err why -> _ = F.remove tmp; Err "{path}: {why}"
+    | Ok h ->
+        if has s h then _ = F.remove tmp; sameSize s h n
+        else settle s h n tmp).
+
+# a stored object of that name must be the same size as the bytes offered;
+# otherwise the store has been damaged (see Durability above)
+sameSize : Store -> String -> Int -> Result String String .
+sameSize s h n = case size s h of
+    Err why -> Err why
+  | Ok m -> if m == n then Ok h else Err "object {h} is stored with {m} bytes, not {n}: the store is damaged (run verify)".
+
+# move a checked temporary file into its place
+settle : Store -> String -> Int -> String -> Result String String .
+settle s h n tmp =
+  dir = P.join (P.join (root s) "objects") (substr h 0 2);
+  case F.create dir of
+    Err why -> _ = F.remove tmp; Err "cannot create {dir}: {why}"
+  | Ok _ -> (case F.rename tmp (objectPath s h) of
+      Err why -> _ = F.remove tmp; Err "cannot store {h}: {why}"
+    | Ok _ -> Ok h).
+
+# copy `from` to `to`, hashing on the way: (hash, bytes copied)
+copyHashing : String -> String -> Result (String, Int) String .
+copyHashing from to = case F.open from "r" of
+    Err why -> Err "cannot read {from}: {why}"
+  | Ok src -> (case F.open to "w" of
+      Err why -> _ = ST.close src; Err "cannot write {to}: {why}"
+    | Ok dst ->
+        r = pump src dst;
+        _ = ST.close src;
+        closed = ST.close dst;
+        case r of
+          Err why -> Err why
+        | Ok (st, n) -> (case closed of
+            Err why -> Err "cannot close {to}: {why}"
+          | Ok _ -> Ok (D.finish st, n))).
+
+# (no signature: the digest state is std/digest's State on 0.18.0 and std/sha's
+# on main, and inference names it on both)
+pump src dst = Sys.loop (Ok (D.init, 0)) (fn acc -> case acc of
+    Err why -> (False, Err why)
+  | Ok (st, n) -> (case ST.read 65536 src of
+      Err why -> (False, Err "read: {why}")
+    | Ok bytes ->
+        if strlen bytes == 0 then (False, Ok (st, n))
+        else case ST.write bytes dst of
+            Err why -> (False, Err "write: {why}")
+          | Ok _ -> (True, Ok (D.update bytes st, n + strlen bytes)))).
+
+# ---- checking ----------------------------------------------------------------------
+
+# re-read an object and compare its bytes with its name
+verify : Store -> String -> Result Unit String .
+verify s h =
+  if not (validHash h) then Err "not an object name: {h}"
+  else case D.sha256File (objectPath s h) of
+    Err why -> Err "{h}: {why}"
+  | Ok got -> if got == h then Ok Unit else Err "{h}: the bytes hash to {got}".
+
+# every object name in the store, sorted
+names : Store -> Result (List String) String .
+names s = case F.walk (P.join (root s) "objects") of
+    Err why -> Err why
+  | Ok paths -> Ok (L.map P.fileName paths).

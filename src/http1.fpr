@@ -1,0 +1,322 @@
+# http1.fpr -- HTTP/1.1 for the origin, as pure functions over text:
+# request heads, byte ranges, conditional requests, response heads.
+#
+#   Http1 = use "http1".
+#   case Http1.parseHead head of
+#       Ok req -> ... req.method, req.path, Http1.header "range" req.headers ...
+#     | Err (status, why) -> ... answer `status` and close
+#
+# The rules are RFC 9110 (semantics) and RFC 9112 (the message syntax); the
+# section numbers below are theirs. std/http's server reads one request per
+# connection and holds every body whole (README.md, gaps), so the origin has
+# its own connection loop (serve.fpr) built on these.
+
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+C = use "std/clock".
+
+# ---- tokens and field values -------------------------------------------------------
+
+isTchar : Int -> Bool .
+isTchar c = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+  or strIndexOf (chr c) "!#$%&'*+-.^_`|~" >= 0.
+
+isToken : String -> Bool .
+isToken s = strlen s > 0 and S.allChars isTchar s.
+
+isOws : Int -> Bool .
+isOws c = c == 32 or c == 9.
+
+# optional white space off both ends (spaces and tabs only, RFC 9110 5.6.3)
+trimOws : String -> String .
+trimOws s =
+  a = Sys.loop 0 (fn i -> if i < strlen s and isOws (charAt s i) then (True, i + 1) else (False, i));
+  b = Sys.loop (strlen s) (fn j -> if j > a and isOws (charAt s (j - 1)) then (True, j - 1) else (False, j));
+  if a == 0 and b == strlen s then s else substr s a (b - a).
+
+# a field value may not hold NUL, CR or LF (RFC 9110 5.5)
+cleanValue : String -> Bool .
+cleanValue v = S.allChars (fn c -> c != 0 and c != 10 and c != 13) v.
+
+# a decimal number of any size, or None when the text is not one
+digits : String -> O.Option Int .
+digits s =
+  if strlen s == 0 then O.None
+  else if S.allChars S.isDigit s then O.Some (L.fold (fn n c -> n * 10 + (c - 48)) 0 (S.codes s))
+  else O.None.
+
+# the elements of a comma-separated list value, trimmed; empty ones dropped
+# (RFC 9110 5.6.1: a recipient ignores empty list elements)
+listItems : String -> List String .
+listItems v = L.filter (fn x -> strlen x > 0) (L.map trimOws (S.split "," v)).
+
+# ---- headers -----------------------------------------------------------------------
+
+# the first value of a header (names are lower case here)
+header : String -> List (String, String) -> O.Option String .
+header name hs = case L.find (fn kv -> case kv of (k, _) -> k == name) hs of
+    O.Some (_, v) -> O.Some v
+  | O.None -> O.None.
+
+# every value of a header joined as one list value (RFC 9110 5.3), or None
+headerAll : String -> List (String, String) -> O.Option String .
+headerAll name hs = case L.filterMap (fn kv -> case kv of (k, v) -> if k == name then O.Some v else O.None) hs of
+    Nil -> O.None
+  | vs -> O.Some (strJoin ", " vs).
+
+count : String -> List (String, String) -> Int .
+count name hs = L.count (fn kv -> case kv of (k, _) -> k == name) hs.
+
+# ---- request heads -----------------------------------------------------------------
+# parseHead takes the bytes before the blank line that ends a request head and
+# answers
+#   { method, target, path, query, minor, headers, keepAlive, hasBody }
+# where minor is the 1.x version, headers have lower-case names in the order
+# received, keepAlive says the connection may carry another request (RFC 9112
+# 9.3), and hasBody says the client sent a body. This origin reads no bodies:
+# it answers such a request and closes the connection, so the next request on
+# it can never start in the middle of a body. A refusal is (status, why).
+
+parseHead : String -> Result { method : String, target : String, path : String, query : String, minor : Int, headers : List (String, String), keepAlive : Bool, hasBody : Bool } (Int, String) .
+parseHead raw = case S.split "\r\n" (dropLeadingCrlf raw) of
+    Nil -> Err (400, "empty request")
+  | line :: rest -> (case requestLine line of
+      Err e -> Err e
+    | Ok (method, target, minor) -> (case fieldLines rest of
+        Err e -> Err e
+      | Ok hs -> finishHead method target minor hs)).
+
+# a server ignores empty lines before the request line (RFC 9112 2.2)
+dropLeadingCrlf : String -> String .
+dropLeadingCrlf s = Sys.loop s (fn t -> if S.startsWith "\r\n" t then (True, S.dropLeft 2 t) else (False, t)).
+
+requestLine : String -> Result (String, String, Int) (Int, String) .
+requestLine line = case S.split " " line of
+    [method, target, version] ->
+      if not (isToken method) then Err (400, "malformed method")
+      else if not (validTarget method target) then Err (400, "malformed request target")
+      else (case versionMinor version of
+          Err e -> Err e
+        | Ok minor -> Ok (method, target, minor))
+  | _ -> Err (400, "malformed request line").
+
+versionMinor : String -> Result Int (Int, String) .
+versionMinor v =
+  if v == "HTTP/1.1" then Ok 1
+  else if v == "HTTP/1.0" then Ok 0
+  else if S.startsWith "HTTP/" v and strlen v == 8 and S.isDigit (charAt v 5) and charAt v 6 == 46 and S.isDigit (charAt v 7)
+    then Err (505, "HTTP version not supported: {v}")
+  else Err (400, "malformed HTTP version").
+
+# origin-form, absolute-form (RFC 9112 3.2.2: a server must accept it), and
+# asterisk-form for OPTIONS; no control bytes
+validTarget : String -> String -> Bool .
+validTarget method t = S.allChars (fn c -> c > 32 and c != 127) t and
+  (S.startsWith "/" t or S.startsWith "http://" t or S.startsWith "https://" t or (t == "*" and method == "OPTIONS")).
+
+# the path and the query of a target (absolute-form reduced to its path)
+splitTarget : String -> (String, String) .
+splitTarget t =
+  p = if S.startsWith "http://" t or S.startsWith "https://" t then fromAuthority t else t;
+  at = strIndexOf "?" p;
+  if at < 0 then (p, "") else (S.left at p, S.dropLeft (at + 1) p).
+
+fromAuthority : String -> String .
+fromAuthority t =
+  start = strIndexOf "://" t + 3;
+  slash = strIndexFrom "/" t start;
+  q = strIndexFrom "?" t start;
+  if slash >= 0 and (q < 0 or slash < q) then S.dropLeft slash t
+  else if q >= 0 then "/{S.dropLeft q t}"
+  else "/".
+
+fieldLines : List String -> Result (List (String, String)) (Int, String) .
+fieldLines ls = case L.fold fieldStep (Ok Nil) ls of
+    Ok rev -> Ok (L.reverse rev)
+  | Err e -> Err e.
+
+fieldStep : Result (List (String, String)) (Int, String) -> String -> Result (List (String, String)) (Int, String) .
+fieldStep acc line = case acc of
+    Err e -> Err e
+  | Ok hs ->
+      at = strIndexOf ":" line;
+      if strlen line > 0 and isOws (charAt line 0) then Err (400, "obsolete line folding")
+      else if at <= 0 then Err (400, "malformed header line")
+      else
+        name = S.left at line;
+        value = trimOws (S.dropLeft (at + 1) line);
+        # a space before the colon is refused (RFC 9112 5.1): it is not a tchar
+        if not (isToken name) then Err (400, "malformed header name")
+        else if not (cleanValue value) then Err (400, "malformed header value")
+        else Ok ((S.toLower name, value) :: hs).
+
+finishHead method target minor hs =
+  connection = case headerAll "connection" hs of O.Some v -> L.map S.toLower (listItems v) | O.None -> Nil;
+  keepAlive = if minor >= 1 then not (L.member "close" connection) else L.member "keep-alive" connection;
+  (path, query) = splitTarget target;
+  if minor >= 1 and count "host" hs != 1 then Err (400, "an HTTP/1.1 request needs exactly one Host header")
+  else case bodyFollows hs of
+    Err e -> Err e
+  | Ok body -> Ok { method = method, target = target, path = path, query = query, minor = minor,
+                    headers = hs, keepAlive = keepAlive and not body, hasBody = body }.
+
+# does a body follow the head? (RFC 9112 6.3) Every Content-Length must be the
+# same valid number.
+bodyFollows : List (String, String) -> Result Bool (Int, String) .
+bodyFollows hs =
+  if count "transfer-encoding" hs > 0 then Ok True
+  else case headerAll "content-length" hs of
+    O.None -> Ok False
+  | O.Some v ->
+      ns = L.map digits (listItems v);
+      if ns == Nil or L.any (fn n -> n == O.None) ns then Err (400, "malformed Content-Length")
+      else if L.any (fn n -> n != unwrapOr (L.head ns)) ns then Err (400, "conflicting Content-Length")
+      else Ok (L.any (fn n -> case n of O.Some k -> k > 0 | O.None -> False) ns).
+
+unwrapOr : O.Option (O.Option Int) -> O.Option Int .
+unwrapOr o = case o of O.Some x -> x | O.None -> O.None.
+
+# ---- byte ranges (RFC 9110 14) ------------------------------------------------------
+
+Spec = Type (FromTo Int Int | From Int | Suffix Int).
+
+# a Range header this origin understands (unit "bytes"), or None
+parseRange : String -> O.Option (List Spec) .
+parseRange v =
+  eq = strIndexOf "=" v;
+  if eq < 0 then O.None
+  else if S.toLower (trimOws (S.left eq v)) != "bytes" then O.None
+  else
+    specs = L.map parseSpec (listItems (S.dropLeft (eq + 1) v));
+    if specs == Nil or L.any (fn sp -> sp == O.None) specs then O.None
+    else O.Some (L.filterMap (fn sp -> sp) specs).
+
+parseSpec : String -> O.Option Spec .
+parseSpec t =
+  dash = strIndexOf "-" t;
+  if dash < 0 then O.None
+  else
+    a = S.left dash t;
+    b = S.dropLeft (dash + 1) t;
+    if a == "" then (case digits b of O.Some n -> O.Some (Suffix n) | O.None -> O.None)
+    else case digits a of
+      O.None -> O.None
+    | O.Some first ->
+        if b == "" then O.Some (From first)
+        else case digits b of
+          O.Some last -> if last >= first then O.Some (FromTo first last) else O.None
+        | O.None -> O.None.
+
+# the bytes [first, last] a spec selects from `size` bytes, or None when it
+# selects none of them (unsatisfiable)
+resolve : Int -> Spec -> O.Option (Int, Int) .
+resolve size sp = case sp of
+    FromTo a b -> if a >= size then O.None else O.Some (a, if b < size then b else size - 1)
+  | From a -> if a >= size then O.None else O.Some (a, size - 1)
+  | Suffix n -> if n == 0 or size == 0 then O.None else O.Some (if n >= size then 0 else size - n, size - 1).
+
+Plan = Type (Whole | Part Int Int | Unsatisfiable).
+
+# what a GET with this Range header gets from `size` bytes. A header that is
+# not understood is ignored, and so is a request for several ranges (answered
+# whole, which RFC 9110 14.2 allows): one range is what players ask for.
+rangePlan : Int -> O.Option String -> Plan .
+rangePlan size h = case h of
+    O.None -> Whole
+  | O.Some v -> (case parseRange v of
+      O.Some [sp] -> (case resolve size sp of O.Some (a, b) -> Part a b | O.None -> Unsatisfiable)
+    | _ -> Whole).
+
+# ---- conditional requests (RFC 9110 13) ---------------------------------------------
+
+# the entity-tags of an If-Match / If-None-Match value: `*`, a list of
+# (weak, tag) with the tag in its quotes, or Malformed
+Tags = Type (AnyTag | TagList (List (Bool, String)) | Malformed).
+
+parseTags : String -> Tags .
+parseTags v = if trimOws v == "*" then AnyTag else
+  (_, res) = Sys.loop (0, TagList Nil) (fn st -> case st of (i, acc) ->
+    j = Sys.loop i (fn k -> if k < strlen v and (isOws (charAt v k) or charAt v k == 44) then (True, k + 1) else (False, k));
+    if j >= strlen v then (False, (j, reverseTags acc))
+    else
+      weak = substr v j 2 == "W/";
+      q = if weak then j + 2 else j;
+      endq = if q < strlen v and charAt v q == 34 then strIndexFrom "\"" v (q + 1) else 0 - 1;
+      if endq < 0 then (False, (j, Malformed))
+      else (True, (endq + 1, consTag (weak, substr v q (endq - q + 1)) acc)));
+  res.
+
+consTag : (Bool, String) -> Tags -> Tags .
+consTag t acc = case acc of TagList ts -> TagList (t :: ts) | other -> other.
+
+reverseTags : Tags -> Tags .
+reverseTags acc = case acc of TagList ts -> TagList (L.reverse ts) | other -> other.
+
+# strong comparison: both strong and the same; weak: the same, either weak
+strongMatch : String -> Tags -> Bool .
+strongMatch etag tags = case tags of
+    AnyTag -> True
+  | TagList ts -> L.any (fn t -> case t of (weak, tag) -> not weak and tag == etag) ts
+  | Malformed -> False.
+
+weakMatch : String -> Tags -> Bool .
+weakMatch etag tags = case tags of
+    AnyTag -> True
+  | TagList ts -> L.any (fn t -> case t of (_, tag) -> tag == etag) ts
+  | Malformed -> False.
+
+Outcome = Type (Proceed | NotModified | PreconditionFailed).
+
+# the preconditions of a request on a representation that exists, in the
+# order RFC 9110 13.2.2 gives. This origin sends no Last-Modified, so
+# If-Unmodified-Since and If-Modified-Since are ignored, as 13.1.3/13.1.4 say.
+preconditions : String -> String -> List (String, String) -> Outcome .
+preconditions method etag hs =
+  ifMatch = headerAll "if-match" hs;
+  ifNoneMatch = headerAll "if-none-match" hs;
+  if (case ifMatch of O.Some v -> not (strongMatch etag (parseTags v)) | O.None -> False) then PreconditionFailed
+  else case ifNoneMatch of
+    O.Some v -> if weakMatch etag (parseTags v)
+        then (if method == "GET" or method == "HEAD" then NotModified else PreconditionFailed)
+        else Proceed
+  | O.None -> Proceed.
+
+# does a Range apply, given If-Range? Only a strong match on the entity-tag;
+# a date never matches here, having no Last-Modified to compare (13.1.5)
+rangeApplies : String -> List (String, String) -> Bool .
+rangeApplies etag hs = case header "if-range" hs of
+    O.None -> True
+  | O.Some v -> trimOws v == etag.
+
+# ---- response heads ----------------------------------------------------------------
+
+reason : Int -> String .
+reason status = case status of
+    200 -> "OK" | 204 -> "No Content" | 206 -> "Partial Content"
+  | 301 -> "Moved Permanently" | 302 -> "Found" | 304 -> "Not Modified"
+  | 400 -> "Bad Request" | 404 -> "Not Found" | 405 -> "Method Not Allowed"
+  | 408 -> "Request Timeout" | 410 -> "Gone" | 412 -> "Precondition Failed"
+  | 416 -> "Range Not Satisfiable" | 431 -> "Request Header Fields Too Large"
+  | 500 -> "Internal Server Error" | 503 -> "Service Unavailable" | 505 -> "HTTP Version Not Supported"
+  | _ -> "Status".
+
+renderHead : Int -> List (String, String) -> String .
+renderHead status hs = strJoin "" (L.append
+  ("HTTP/1.1 {status} {reason status}\r\n" :: L.map (fn kv -> case kv of (k, v) -> "{k}: {v}\r\n") hs)
+  ["\r\n"]).
+
+# ---- dates (RFC 9110 5.6.7, IMF-fixdate) -----------------------------------------------
+
+two : Int -> String .
+two n = if n < 10 then "0{n}" else str n.
+
+# seconds since 1970 -> "Sun, 06 Nov 1994 08:49:37 GMT"
+imfDate : Int -> String .
+imfDate secs =
+  days = (if secs >= 0 then secs else secs - 86399) / 86400;
+  rest = secs - days * 86400;
+  case C.civil days of (y, m, d) ->
+    wd = substr "SunMonTueWedThuFriSat" (((days + 4) % 7) * 3) 3;
+    mon = substr "JanFebMarAprMayJunJulAugSepOctNovDec" ((m - 1) * 3) 3;
+    "{wd}, {two d} {mon} {y} {two (rest / 3600)}:{two ((rest % 3600) / 60)}:{two (rest % 60)} GMT".

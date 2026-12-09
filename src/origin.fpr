@@ -1,0 +1,198 @@
+# origin.fpr -- what the origin answers, as pure functions: the routes, the
+# cache header table of the design's section 4.2, and the responses for
+# objects (ranges, conditional requests) and video pointers.
+#
+# serve.fpr gathers the facts a route needs (whether an object exists, its
+# size and first bytes, a pointer's text, the app's assets) and writes what
+# these functions decide, so tests/origin.fpr checks every header without a
+# socket or a file.
+
+Http1 = use "http1".
+D = use "std/digest".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+
+# ---- routes ------------------------------------------------------------------------
+
+Route = Type (Object String | Pointer String | Watch String | Index | Asset String
+  | Health | NotFound | QueryRefused).
+
+# Under /o/ there are no query strings (section 4.2): one object, one URL, so
+# a cache never holds two copies of it. A query there is refused, not ignored.
+route : String -> String -> Route .
+route path query =
+  if S.startsWith "/o/" path then (if query != "" then QueryRefused else oneSegment Object (S.dropLeft 3 path))
+  else if S.startsWith "/v/" path then oneSegment Pointer (S.dropLeft 3 path)
+  else if S.startsWith "/watch/" path then oneSegment Watch (S.dropLeft 7 path)
+  else if S.startsWith "/app/" path then oneSegment Asset (S.dropLeft 5 path)
+  else if path == "/" then Index
+  else if path == "/health" then Health
+  else NotFound.
+
+oneSegment : (String -> Route) -> String -> Route .
+oneSegment k rest = if rest == "" or strIndexOf "/" rest >= 0 then NotFound else k rest.
+
+# A video ID: letters, digits, '-' and '_'. It names the pointer's file, so
+# its length is bounded by the file system's name limit (255 bytes, less
+# ".json"), not by a choice made here.
+validId : String -> Bool .
+validId id = strlen id > 0 and strlen id <= 250 and
+  S.allChars (fn c -> (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95) id.
+
+# the methods each route answers
+allowed : Route -> List String .
+allowed r = case r of
+    Object _ -> ["GET", "HEAD", "OPTIONS"]
+  | Pointer _ -> ["GET", "HEAD", "OPTIONS"]
+  | _ -> ["GET", "HEAD"].
+
+# ---- the cache header table (section 4.2) ----------------------------------------------
+
+Class = Type (Immutable | VideoPointer | EntryHtml | Uncached).
+
+cacheControl : Class -> String .
+cacheControl c = case c of
+    Immutable -> "public, max-age=31536000, immutable"
+  | VideoPointer -> "public, max-age=60, stale-while-revalidate=600"
+  | EntryHtml -> "public, max-age=60"
+  | Uncached -> "no-store".
+
+# ---- responses ---------------------------------------------------------------------
+# A body is nothing, bytes in hand, or a slice of a file: (path, offset, length).
+
+Body = Type (Empty | Held String | Slice String Int Int).
+
+bodyLength : Body -> Int .
+bodyLength b = case b of Empty -> 0 | Held s -> strlen s | Slice _ _ n -> n.
+
+response : Int -> List (String, String) -> Body -> { status : Int, headers : List (String, String), body : Body } .
+response status hs body = { status = status, headers = hs, body = body }.
+
+text : Int -> String -> { status : Int, headers : List (String, String), body : Body } .
+text status msg = response status
+  [("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", cacheControl Uncached),
+   ("Content-Length", str (strlen msg))]
+  (Held msg).
+
+notAllowed : Route -> { status : Int, headers : List (String, String), body : Body } .
+notAllowed r =
+  base = text 405 "method not allowed\n";
+  { base | headers = ("Allow", strJoin ", " (allowed r)) :: base.headers }.
+
+# HEAD answers the headers GET would, Content-Length included, and no body
+forMethod : String -> { status : Int, headers : List (String, String), body : Body } -> { status : Int, headers : List (String, String), body : Body } .
+forMethod method resp = if method == "HEAD" then { resp | body = Empty } else resp.
+
+# ---- media types -------------------------------------------------------------------
+# An object is bytes and nothing else, so its type is read from its first
+# bytes: a pure function of the content, as cacheable as the content itself.
+
+mp4Boxes = ["ftyp", "styp", "moof", "moov", "sidx", "mdat", "free", "emsg", "prft"].
+
+sniff : String -> String .
+sniff b =
+  if S.startsWith "#EXTM3U" b then "application/vnd.apple.mpegurl"
+  else if strlen b >= 8 and L.member (substr b 4 4) mp4Boxes then "video/mp4"
+  else if S.startsWith (strJoin "" [chr 255, chr 216, chr 255]) b then "image/jpeg"
+  else if S.startsWith (strJoin "" [chr 137, "PNG\r\n", chr 26, "\n"]) b then "image/png"
+  else if S.startsWith "RIFF" b and substr b 8 4 == "WEBP" then "image/webp"
+  else if S.startsWith "WEBVTT" b then "text/vtt; charset=utf-8"
+  else "application/octet-stream".
+
+# ---- objects: /o/<hash> ----------------------------------------------------------------
+
+quoted : String -> String .
+quoted h = "\"{h}\"".
+
+# Cross-origin pages may read everything an object answers (section 4.2:
+# Access-Control-Allow-Origin *); a player in another origin also reads the
+# range headers.
+corsHeaders = [("Access-Control-Allow-Origin", "*"),
+  ("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, ETag")].
+
+# the headers of every object response; no cookies, no Vary (section 4.2)
+objectHeaders : String -> List (String, String) .
+objectHeaders h = L.append
+  [("Cache-Control", cacheControl Immutable), ("ETag", quoted h), ("Accept-Ranges", "bytes")]
+  (L.append corsHeaders [("X-Content-Type-Options", "nosniff")]).
+
+# The object's facts: None when it is not stored, else (path, size, first bytes).
+objectResponse : String -> List (String, String) -> String -> O.Option (String, Int, String) -> { status : Int, headers : List (String, String), body : Body } .
+objectResponse method hs h facts = case facts of
+    O.None -> text 404 "no such object\n"
+  | O.Some (path, size, head) ->
+      etag = quoted h;
+      base = objectHeaders h;
+      case Http1.preconditions method etag hs of
+        Http1.PreconditionFailed -> text 412 "precondition failed\n"
+      | Http1.NotModified -> response 304 base Empty
+      | Http1.Proceed ->
+          plan = if method == "GET" and Http1.rangeApplies etag hs
+            then Http1.rangePlan size (Http1.header "range" hs) else Http1.Whole;
+          withType = L.append base [("Content-Type", sniff head)];
+          case plan of
+            Http1.Whole -> response 200 (L.append withType [("Content-Length", str size)]) (Slice path 0 size)
+          | Http1.Part a b -> response 206
+              (L.append withType [("Content-Range", "bytes {a}-{b}/{size}"), ("Content-Length", str (b - a + 1))])
+              (Slice path a (b - a + 1))
+          | Http1.Unsatisfiable ->
+              msg = "range not satisfiable\n";
+              response 416
+                (L.append corsHeaders [("Content-Range", "bytes */{size}"), ("Content-Type", "text/plain; charset=utf-8"),
+                  ("Cache-Control", cacheControl Uncached), ("Content-Length", str (strlen msg))])
+                (Held msg).
+
+# CORS preflight for /o/ and /v/: a player in another origin may send Range
+# and conditional headers
+preflight : { status : Int, headers : List (String, String), body : Body } .
+preflight = response 204
+  [("Access-Control-Allow-Origin", "*"), ("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS"),
+   ("Access-Control-Allow-Headers", "Range, If-Range, If-None-Match, If-Match"),
+   ("Access-Control-Max-Age", "86400"), ("Content-Length", "0")]
+  Empty.
+
+# ---- video pointers: /v/<video-id> -------------------------------------------------------
+# A pointer is a small JSON document that changes (a title, a state), so it is
+# cached briefly and revalidated by its entity-tag: the SHA-256 of its bytes.
+
+pointerResponse : String -> List (String, String) -> O.Option String -> { status : Int, headers : List (String, String), body : Body } .
+pointerResponse method hs facts = case facts of
+    O.None -> text 404 "no such video\n"
+  | O.Some json ->
+      etag = quoted (D.sha256 json);
+      base = L.append
+        [("Cache-Control", cacheControl VideoPointer), ("ETag", etag)]
+        (L.append corsHeaders [("X-Content-Type-Options", "nosniff")]);
+      case Http1.preconditions method etag hs of
+        Http1.PreconditionFailed -> text 412 "precondition failed\n"
+      | Http1.NotModified -> response 304 base Empty
+      | Http1.Proceed -> response 200
+          (L.append base [("Content-Type", "application/json"), ("Content-Length", str (strlen json))])
+          (Held json).
+
+# ---- the app shell -----------------------------------------------------------------
+# Entry HTML is cached for a minute; assets have their hash in their name and
+# never change (section 4.2). An asset is (name, media type, bytes, hash).
+
+pageResponse : String -> List (String, String) -> String -> { status : Int, headers : List (String, String), body : Body } .
+pageResponse method hs html =
+  etag = quoted (D.sha256 html);
+  base = [("Cache-Control", cacheControl EntryHtml), ("ETag", etag), ("X-Content-Type-Options", "nosniff")];
+  case Http1.preconditions method etag hs of
+    Http1.NotModified -> response 304 base Empty
+  | _ -> response 200
+      (L.append base [("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str (strlen html))])
+      (Held html).
+
+assetResponse : String -> List (String, String) -> String -> List (String, String, String, String) -> { status : Int, headers : List (String, String), body : Body } .
+assetResponse method hs name assets = case L.find (fn a -> case a of (n, _, _, _) -> n == name) assets of
+    O.None -> text 404 "no such asset\n"
+  | O.Some (_, mediaType, bytes, h) ->
+      etag = quoted h;
+      base = [("Cache-Control", cacheControl Immutable), ("ETag", etag), ("X-Content-Type-Options", "nosniff")];
+      case Http1.preconditions method etag hs of
+        Http1.NotModified -> response 304 base Empty
+      | _ -> response 200
+          (L.append base [("Content-Type", mediaType), ("Content-Length", str (strlen bytes))])
+          (Held bytes).

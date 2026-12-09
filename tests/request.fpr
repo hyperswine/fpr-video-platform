@@ -1,0 +1,52 @@
+# Request heads (RFC 9112): the request line, header fields, Host, and when a
+# connection may carry the next request.
+Http1 = use "../src/http1".
+Test = use "std/test".
+O = use "std/option".
+
+parse t = Http1.parseHead t.
+
+status r = case r of Ok _ -> 0 | Err (code, _) -> code.
+field f r = case r of Ok req -> O.Some (f req) | Err _ -> O.None.
+alive r = field (fn q -> q.keepAlive) r.
+sendsBody r = field (fn q -> q.hasBody) r.
+
+simple = parse "GET /o/abc?x=1 HTTP/1.1\r\nHost: example.org\r\nRange: bytes=0-9\r\nIf-None-Match:  \"t\" \t".
+
+main = Test.run [
+  Test.equal "the method" (O.Some "GET") (field (fn q -> q.method) simple),
+  Test.equal "the path" (O.Some "/o/abc") (field (fn q -> q.path) simple),
+  Test.equal "the query" (O.Some "x=1") (field (fn q -> q.query) simple),
+  Test.equal "the version" (O.Some 1) (field (fn q -> q.minor) simple),
+  Test.equal "header names are lower case, values trimmed" (O.Some (O.Some "\"t\"")) (field (fn q -> Http1.header "if-none-match" q.headers) simple),
+  Test.equal "HTTP/1.1 keeps the connection" (O.Some True) (alive simple),
+  Test.equal "Connection: close ends it" (O.Some False) (alive (parse "GET / HTTP/1.1\r\nHost: a\r\nConnection: close")),
+  Test.equal "connection options are case-insensitive lists" (O.Some False) (alive (parse "GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade, CLOSE")),
+  Test.equal "HTTP/1.0 closes by default" (O.Some False) (alive (parse "GET / HTTP/1.0")),
+  Test.equal "HTTP/1.0 may ask to alive it" (O.Some True) (alive (parse "GET / HTTP/1.0\r\nConnection: Keep-Alive")),
+  Test.equal "HTTP/1.0 needs no Host" 0 (status (parse "GET / HTTP/1.0")),
+  Test.equal "HTTP/1.1 needs a Host" 400 (status (parse "GET / HTTP/1.1")),
+  Test.equal "two Hosts are refused" 400 (status (parse "GET / HTTP/1.1\r\nHost: a\r\nHost: b")),
+  Test.equal "empty lines before the request line are ignored" (O.Some "/x") (field (fn q -> q.path) (parse "\r\n\r\nGET /x HTTP/1.1\r\nHost: a")),
+  Test.equal "line folding is refused" 400 (status (parse "GET / HTTP/1.1\r\nHost: a\r\nX-A: b\r\n  c")),
+  Test.equal "space before the colon is refused" 400 (status (parse "GET / HTTP/1.1\r\nHost : a")),
+  Test.equal "a header line without a colon is refused" 400 (status (parse "GET / HTTP/1.1\r\nHost: a\r\nnonsense")),
+  Test.equal "NUL in a value is refused" 400 (status (parse "GET / HTTP/1.1\r\nHost: a{chr 0}b")),
+  Test.equal "HTTP/2.0 is not supported" 505 (status (parse "GET / HTTP/2.0\r\nHost: a")),
+  Test.equal "a garbled version is refused" 400 (status (parse "GET / HTTQ/1.1\r\nHost: a")),
+  Test.equal "an extra word is refused" 400 (status (parse "GET / HTTP/1.1 x\r\nHost: a")),
+  Test.equal "two spaces are refused" 400 (status (parse "GET  / HTTP/1.1\r\nHost: a")),
+  Test.equal "a target must be a path" 400 (status (parse "GET o/abc HTTP/1.1\r\nHost: a")),
+  Test.equal "a bad method is refused" 400 (status (parse "G(T / HTTP/1.1\r\nHost: a")),
+  Test.equal "absolute-form is reduced to its path" (O.Some ("/o/abc", "x=1")) (field (fn q -> (q.path, q.query)) (parse "GET http://example.org/o/abc?x=1 HTTP/1.1\r\nHost: example.org")),
+  Test.equal "absolute-form without a path is /" (O.Some "/") (field (fn q -> q.path) (parse "GET http://example.org HTTP/1.1\r\nHost: example.org")),
+  Test.equal "OPTIONS * is accepted" 0 (status (parse "OPTIONS * HTTP/1.1\r\nHost: a")),
+  Test.equal "GET * is refused" 400 (status (parse "GET * HTTP/1.1\r\nHost: a")),
+  Test.equal "no body by default" (O.Some False) (sendsBody simple),
+  Test.equal "Content-Length 0 is no body" (O.Some False) (sendsBody (parse "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0")),
+  Test.equal "a body means the connection ends after the answer" (O.Some (True, False)) (field (fn q -> (q.hasBody, q.keepAlive)) (parse "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5")),
+  Test.equal "chunked is a body" (O.Some True) (sendsBody (parse "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked")),
+  Test.equal "equal Content-Lengths are one" (O.Some True) (sendsBody (parse "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5")),
+  Test.equal "conflicting Content-Lengths are refused" 400 (status (parse "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6")),
+  Test.equal "a Content-Length that is not a number is refused" 400 (status (parse "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1")),
+  Test.equal "an empty head is refused" 400 (status (parse ""))].

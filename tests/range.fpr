@@ -1,0 +1,71 @@
+# Range requests (RFC 9110 14): parsing, resolving against a size, and the
+# 206 / 416 / 200 answers an object gets.
+Http1 = use "../src/http1".
+Origin = use "../src/origin".
+Test = use "std/test".
+O = use "std/option".
+L = use "std/list".
+S = use "std/string".
+
+h = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".
+etag = "\"{h}\"".
+
+plan1000 v = Http1.rangePlan 1000 (O.Some v).
+
+# an object of 1000 bytes whose first bytes are an fMP4 segment
+facts = O.Some ("data/objects/2c/{h}", 1000, strJoin "" [chr 0, chr 0, chr 0, chr 24, "styp"]).
+
+get hs = Origin.objectResponse "GET" hs h facts.
+headOf hs = Origin.objectResponse "HEAD" hs h facts.
+statusOf r = r.status.
+bodyOf r = r.body.
+hdr name r = Http1.header name (L.map (fn kv -> case kv of (k, v) -> (S.toLower k, v)) r.headers).
+
+main = Test.run [
+  Test.equal "bytes=0-499" (O.Some [Http1.FromTo 0 499]) (Http1.parseRange "bytes=0-499"),
+  Test.equal "bytes=500-" (O.Some [Http1.From 500]) (Http1.parseRange "bytes=500-"),
+  Test.equal "bytes=-500" (O.Some [Http1.Suffix 500]) (Http1.parseRange "bytes=-500"),
+  Test.equal "the unit is case-insensitive and white space is allowed" (O.Some [Http1.FromTo 0 1]) (Http1.parseRange "Bytes = 0-1"),
+  Test.equal "several ranges" (O.Some [Http1.FromTo 0 1, Http1.FromTo 5 9]) (Http1.parseRange "bytes=0-1, 5-9"),
+  Test.equal "empty list elements are ignored" (O.Some [Http1.FromTo 0 1, Http1.FromTo 5 9]) (Http1.parseRange "bytes=0-1,,5-9"),
+  Test.equal "another unit is not understood" O.None (Http1.parseRange "items=0-1"),
+  Test.equal "last before first is invalid" O.None (Http1.parseRange "bytes=5-1"),
+  Test.equal "letters are invalid" O.None (Http1.parseRange "bytes=a-1"),
+  Test.equal "a lone dash is invalid" O.None (Http1.parseRange "bytes=-"),
+  Test.equal "no ranges is invalid" O.None (Http1.parseRange "bytes="),
+  Test.equal "a sign is invalid" O.None (Http1.parseRange "bytes=+1-2"),
+  Test.equal "two dashes are invalid" O.None (Http1.parseRange "bytes=0-1-2"),
+  Test.equal "a position past any Int is still a number" (O.Some [Http1.From (2 ^ 80)]) (Http1.parseRange "bytes=1208925819614629174706176-"),
+
+  Test.equal "no Range: the whole" Http1.Whole (Http1.rangePlan 1000 O.None),
+  Test.equal "first to last" (Http1.Part 0 499) (plan1000 "bytes=0-499"),
+  Test.equal "from a position to the end" (Http1.Part 500 999) (plan1000 "bytes=500-"),
+  Test.equal "a suffix" (Http1.Part 800 999) (plan1000 "bytes=-200"),
+  Test.equal "a suffix longer than the object is all of it" (Http1.Part 0 999) (plan1000 "bytes=-2000"),
+  Test.equal "a last position past the end is clamped" (Http1.Part 900 999) (plan1000 "bytes=900-5000"),
+  Test.equal "the last byte alone" (Http1.Part 999 999) (plan1000 "bytes=999-999"),
+  Test.equal "starting at the size is unsatisfiable" Http1.Unsatisfiable (plan1000 "bytes=1000-"),
+  Test.equal "starting past the size is unsatisfiable" Http1.Unsatisfiable (plan1000 "bytes=1000-2000"),
+  Test.equal "a huge start is unsatisfiable" Http1.Unsatisfiable (plan1000 "bytes=1208925819614629174706176-"),
+  Test.equal "a zero suffix is unsatisfiable" Http1.Unsatisfiable (plan1000 "bytes=-0"),
+  Test.equal "several ranges are answered whole" Http1.Whole (plan1000 "bytes=0-1,5-9"),
+  Test.equal "a header not understood is ignored" Http1.Whole (plan1000 "bytes=x"),
+  Test.equal "an empty object satisfies no range" Http1.Unsatisfiable (Http1.rangePlan 0 (O.Some "bytes=0-")),
+  Test.equal "an empty object satisfies no suffix" Http1.Unsatisfiable (Http1.rangePlan 0 (O.Some "bytes=-5")),
+
+  Test.equal "a range is 206" 206 (statusOf (get [("range", "bytes=0-99")])),
+  Test.equal "206 says which bytes" (O.Some "bytes 0-99/1000") (hdr "content-range" (get [("range", "bytes=0-99")])),
+  Test.equal "206 has the range's length" (O.Some "100") (hdr "content-length" (get [("range", "bytes=0-99")])),
+  Test.equal "206 sends that slice of the file" (Origin.Slice "data/objects/2c/{h}" 0 100) (bodyOf (get [("range", "bytes=0-99")])),
+  Test.equal "a suffix range sends the tail" (Origin.Slice "data/objects/2c/{h}" 990 10) (bodyOf (get [("range", "bytes=-10")])),
+  Test.equal "an unsatisfiable range is 416" 416 (statusOf (get [("range", "bytes=1000-")])),
+  Test.equal "416 says the size" (O.Some "bytes */1000") (hdr "content-range" (get [("range", "bytes=1000-")])),
+  Test.equal "HEAD ignores Range" 200 (statusOf (headOf [("range", "bytes=0-99")])),
+  Test.equal "HEAD has the whole length and no body" (O.Some "1000", Origin.Empty)
+    (hdr "content-length" (Origin.forMethod "HEAD" (headOf [("range", "bytes=0-99")])), (bodyOf (Origin.forMethod "HEAD" (headOf [("range", "bytes=0-99")])))),
+  Test.equal "If-Range with the entity-tag keeps the range" 206 (statusOf (get [("range", "bytes=0-99"), ("if-range", etag)])),
+  Test.equal "If-Range with another tag sends the whole" 200 (statusOf (get [("range", "bytes=0-99"), ("if-range", "\"other\"")])),
+  Test.equal "If-Range with a weak tag sends the whole" 200 (statusOf (get [("range", "bytes=0-99"), ("if-range", "W/{etag}")])),
+  Test.equal "If-Range with a date sends the whole" 200 (statusOf (get [("range", "bytes=0-99"), ("if-range", "Tue, 09 Dec 2026 10:00:00 GMT")])),
+  Test.equal "several ranges send the whole" (Origin.Slice "data/objects/2c/{h}" 0 1000) (bodyOf (get [("range", "bytes=0-1,5-9")])),
+  Test.equal "every answer to a range says ranges are accepted" (O.Some "bytes") (hdr "accept-ranges" (get [("range", "bytes=0-99")]))].

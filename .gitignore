@@ -1,0 +1,7 @@
+build/
+.fpr/deps/
+# the object store and pointers made by tools/ingest.sol
+data/
+# ffmpeg's working files for an ingest
+work/
+node_modules/

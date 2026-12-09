@@ -1,0 +1,74 @@
+# The object store: names, the hash check on write, append-only, streaming.
+Store = use "../src/store".
+Test = use "std/test".
+F = use "std/file".
+D = use "std/digest".
+O = use "std/option".
+S = use "std/string".
+L = use "std/list".
+
+helloHash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".
+
+okOr : a -> Result a String -> a .
+okOr d r = case r of Ok v -> v | Err _ -> d.
+
+isErr : Result a String -> Bool .
+isErr r = case r of Ok _ -> False | Err _ -> True.
+
+errText : Result a String -> String .
+errText r = case r of Ok _ -> "" | Err why -> why.
+
+# every byte value, so nothing is lost to text handling
+allBytes = strJoin "" (L.map chr (L.range 0 255)).
+
+main =
+  dir = "build/test-store-{Sys.timeUs Unit}";
+  s = case Store.open dir of Ok st -> st | Err why -> error why;
+  first = Store.putBytes s O.None "hello";
+  firstBack = case first of Ok h -> F.readBytes (Store.objectPath s h) | Err why -> Err why;
+  again = Store.putBytes s O.None "hello";
+  wrong = Store.putBytes s (O.Some helloHash) "hellO";
+  wrongName = Store.putBytes s (O.Some "ABC") "hello";
+  right = Store.putBytes s (O.Some helloHash) "hello";
+  binary = Store.putBytes s O.None allBytes;
+  binaryBack = F.readBytes (Store.objectPath s (okOr "" binary));
+  # bigger than one 64 KiB read, so the streamed copy takes several turns
+  bigText = strJoin "" (L.map (fn i -> "line {i} of the streamed test file\n") (L.range 1 6000));
+  bigPath = "{dir}/big.txt";
+  _ = F.writeText bigPath bigText;
+  big = Store.putFile s O.None bigPath;
+  bigWrong = Store.putFile s (O.Some helloHash) bigPath;
+  bigBack = F.readBytes (Store.objectPath s (okOr "" big));
+  bigAgain = Store.putFile s (O.Some (D.sha256 bigText)) bigPath;
+  verified = Store.verify s helloHash;
+  # damage an object in place (as a crash without fsync might): verify and a
+  # second write both notice
+  _ = F.writeText (Store.objectPath s helloHash) "hell";
+  damaged = Store.verify s helloHash;
+  rewrite = Store.putBytes s O.None "hello";
+  names = okOr Nil (Store.names s);
+  leftovers = okOr ["?"] (F.list "{dir}/tmp");
+  _ = F.removeAll dir;
+  Test.run [
+    Test.equal "a name is the SHA-256 of the bytes" (Ok helloHash) first,
+    Test.equal "the object holds the bytes" (Ok "hello") firstBack,
+    Test.equal "writing the same bytes again finds them" (Ok helloHash) again,
+    Test.that "bytes that do not match the expected hash are refused" (isErr wrong),
+    Test.that "the refusal says both hashes" (S.contains helloHash (errText wrong) and S.contains "mismatch" (errText wrong)),
+    Test.that "an expected name that is not a SHA-256 is refused" (isErr wrongName),
+    Test.equal "bytes that match the expected hash are stored" (Ok helloHash) right,
+    Test.equal "every byte value survives the store" (Ok allBytes) binaryBack,
+    Test.equal "a streamed file is named by its SHA-256" (Ok (D.sha256 bigText)) big,
+    Test.equal "a streamed file is stored whole" (Ok bigText) bigBack,
+    Test.that "a streamed file that does not match is refused" (isErr bigWrong),
+    Test.equal "a streamed file with the right expectation is accepted" (Ok (D.sha256 bigText)) bigAgain,
+    Test.equal "verify passes an intact object" (Ok Unit) verified,
+    Test.that "verify finds a damaged object" (isErr damaged),
+    Test.that "a second write finds a damaged object instead of trusting it" (isErr rewrite and S.contains "damaged" (errText rewrite)),
+    Test.equal "names lists every object, sorted" (L.sortWith S.compare [helloHash, D.sha256 allBytes, D.sha256 bigText]) names,
+    Test.equal "no temporary files are left behind" Nil leftovers,
+    Test.that "a valid name is 64 lower-case hex digits" (Store.validHash helloHash),
+    Test.that "upper case is not a valid name" (not (Store.validHash (S.toUpper helloHash))),
+    Test.that "63 digits are not a valid name" (not (Store.validHash (S.dropLeft 1 helloHash))),
+    Test.that "a path is not a valid name" (not (Store.validHash "../../../../etc/passwd/0123456789012345678901234567890123456789012")),
+    Test.that "has refuses a name that is not a hash" (not (Store.has s "../store.fpr"))].

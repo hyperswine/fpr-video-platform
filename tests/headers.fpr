@@ -1,0 +1,104 @@
+# The header logic: the cache table of section 4.2, conditional requests
+# (RFC 9110 13), object and pointer responses, routes and media types.
+Http1 = use "../src/http1".
+Origin = use "../src/origin".
+Test = use "std/test".
+D = use "std/digest".
+O = use "std/option".
+L = use "std/list".
+S = use "std/string".
+
+h = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".
+etag = "\"{h}\"".
+path = "data/objects/2c/{h}".
+facts = O.Some (path, 1000, "#EXTM3U\n#EXT-X-VERSION:7\n").
+
+statusOf r = r.status.
+bodyOf r = r.body.
+names r = L.map (fn kv -> case kv of (k, _) -> S.toLower k) r.headers.
+hdr name r = Http1.header name (L.map (fn kv -> case kv of (k, v) -> (S.toLower k, v)) r.headers).
+
+obj method hs = Origin.objectResponse method hs h facts.
+get hs = obj "GET" hs.
+
+pointer = "\{\"id\":\"sample\",\"manifest\":\"{h}\"}".
+pointerTag = "\"{D.sha256 pointer}\"".
+ptr hs = Origin.pointerResponse "GET" hs (O.Some pointer).
+
+ok = get Nil.
+
+main = Test.run [
+  Test.equal "objects are immutable for a year" "public, max-age=31536000, immutable" (Origin.cacheControl Origin.Immutable),
+  Test.equal "pointers are fresh for a minute, stale for ten" "public, max-age=60, stale-while-revalidate=600" (Origin.cacheControl Origin.VideoPointer),
+  Test.equal "entry HTML is fresh for a minute" "public, max-age=60" (Origin.cacheControl Origin.EntryHtml),
+
+  Test.equal "an object is 200" 200 (statusOf ok),
+  Test.equal "an object carries the immutable cache header" (O.Some "public, max-age=31536000, immutable") (hdr "cache-control" ok),
+  Test.equal "an object's ETag is its hash" (O.Some etag) (hdr "etag" ok),
+  Test.equal "an object accepts ranges" (O.Some "bytes") (hdr "accept-ranges" ok),
+  Test.equal "any origin may read an object" (O.Some "*") (hdr "access-control-allow-origin" ok),
+  Test.equal "an object's type is read from its bytes" (O.Some "application/vnd.apple.mpegurl") (hdr "content-type" ok),
+  Test.equal "an object's length is its size" (O.Some "1000") (hdr "content-length" ok),
+  Test.equal "an object is sent from its file" (Origin.Slice path 0 1000) (bodyOf ok),
+  Test.that "an object sets no cookie and no Vary" (not (L.member "set-cookie" (names ok)) and not (L.member "vary" (names ok))),
+  Test.equal "a missing object is 404" 404 (statusOf (Origin.objectResponse "GET" Nil h O.None)),
+  Test.equal "a 404 is not cached" (O.Some "no-store") (hdr "cache-control" (Origin.objectResponse "GET" Nil h O.None)),
+
+  Test.equal "If-None-Match with the tag is 304" 304 (statusOf (get [("if-none-match", etag)])),
+  Test.equal "304 has no body" Origin.Empty (bodyOf (get [("if-none-match", etag)])),
+  Test.equal "304 keeps the cache header" (O.Some "public, max-age=31536000, immutable") (hdr "cache-control" (get [("if-none-match", etag)])),
+  Test.equal "304 keeps the ETag" (O.Some etag) (hdr "etag" (get [("if-none-match", etag)])),
+  Test.that "304 sends no Content-Type or Content-Length" (not (L.member "content-type" (names (get [("if-none-match", etag)]))) and not (L.member "content-length" (names (get [("if-none-match", etag)])))),
+  Test.equal "If-None-Match compares weakly" 304 (statusOf (get [("if-none-match", "W/{etag}")])),
+  Test.equal "If-None-Match * matches" 304 (statusOf (get [("if-none-match", "*")])),
+  Test.equal "If-None-Match finds the tag in a list" 304 (statusOf (get [("if-none-match", "\"a\", W/\"b\", {etag}")])),
+  Test.equal "If-None-Match over two header lines" 304 (statusOf (get [("if-none-match", "\"a\""), ("if-none-match", etag)])),
+  Test.equal "If-None-Match with other tags is 200" 200 (statusOf (get [("if-none-match", "\"a\", \"b\"")])),
+  Test.equal "a malformed If-None-Match is ignored" 200 (statusOf (get [("if-none-match", "abc")])),
+  Test.equal "HEAD with a matching tag is 304" 304 (statusOf (obj "HEAD" [("if-none-match", etag)])),
+  Test.equal "If-None-Match wins over Range" 304 (statusOf (get [("if-none-match", etag), ("range", "bytes=0-9")])),
+  Test.equal "If-Match with the tag proceeds" 200 (statusOf (get [("if-match", etag)])),
+  Test.equal "If-Match * proceeds" 200 (statusOf (get [("if-match", "*")])),
+  Test.equal "If-Match with another tag is 412" 412 (statusOf (get [("if-match", "\"other\"")])),
+  Test.equal "If-Match compares strongly" 412 (statusOf (get [("if-match", "W/{etag}")])),
+  Test.equal "If-Modified-Since is ignored (no Last-Modified)" 200 (statusOf (get [("if-modified-since", "Tue, 09 Dec 2026 10:00:00 GMT")])),
+  Test.equal "parseTags reads weak and strong tags" (Http1.TagList [(False, "\"a\""), (True, "\"b,c\"")]) (Http1.parseTags " \"a\" , W/\"b,c\""),
+  Test.equal "parseTags refuses an unquoted tag" Http1.Malformed (Http1.parseTags "a"),
+
+  Test.equal "a pointer is 200" 200 (statusOf (ptr Nil)),
+  Test.equal "a pointer is cached briefly" (O.Some "public, max-age=60, stale-while-revalidate=600") (hdr "cache-control" (ptr Nil)),
+  Test.equal "a pointer is JSON" (O.Some "application/json") (hdr "content-type" (ptr Nil)),
+  Test.equal "a pointer's ETag is the hash of its bytes" (O.Some pointerTag) (hdr "etag" (ptr Nil)),
+  Test.equal "a pointer revalidates to 304" 304 (statusOf (ptr [("if-none-match", pointerTag)])),
+  Test.equal "a pointer is sent whole" (Origin.Held pointer) (bodyOf (ptr Nil)),
+  Test.equal "a missing pointer is 404" 404 (statusOf (Origin.pointerResponse "GET" Nil O.None)),
+
+  Test.equal "an asset is immutable" (O.Some "public, max-age=31536000, immutable")
+    (hdr "cache-control" (Origin.assetResponse "GET" Nil "player-abc.js" [("player-abc.js", "text/javascript; charset=utf-8", "x", "abc")])),
+  Test.equal "an unknown asset is 404" 404 (statusOf (Origin.assetResponse "GET" Nil "player-zzz.js" [("player-abc.js", "text/javascript", "x", "abc")])),
+  Test.equal "entry HTML is cached for a minute" (O.Some "public, max-age=60") (hdr "cache-control" (Origin.pageResponse "GET" Nil "<!doctype html>")),
+
+  Test.equal "HEAD keeps the length and drops the body" (O.Some "1000", Origin.Empty) (hdr "content-length" (Origin.forMethod "HEAD" ok), bodyOf (Origin.forMethod "HEAD" ok)),
+  Test.equal "405 names the methods allowed" (O.Some "GET, HEAD, OPTIONS") (hdr "allow" (Origin.notAllowed (Origin.Object h))),
+  Test.equal "preflight allows Range" (O.Some "Range, If-Range, If-None-Match, If-Match") (hdr "access-control-allow-headers" Origin.preflight),
+
+  Test.equal "/o/<hash> is an object" (Origin.Object h) (Origin.route "/o/{h}" ""),
+  Test.equal "a query under /o/ is refused" Origin.QueryRefused (Origin.route "/o/{h}" "v=2"),
+  Test.equal "/o/ takes one segment" Origin.NotFound (Origin.route "/o/{h}/x" ""),
+  Test.equal "/v/<id> is a pointer" (Origin.Pointer "sample") (Origin.route "/v/sample" ""),
+  Test.equal "/watch/<id> is a page" (Origin.Watch "sample") (Origin.route "/watch/sample" ""),
+  Test.equal "/app/<name> is an asset" (Origin.Asset "player-abc.js") (Origin.route "/app/player-abc.js" ""),
+  Test.equal "/ is the index" Origin.Index (Origin.route "/" ""),
+  Test.equal "anything else is not found" Origin.NotFound (Origin.route "/etc/passwd" ""),
+  Test.that "a video ID is letters, digits, - and _" (Origin.validId "Sample_video-01" and not (Origin.validId "../x") and not (Origin.validId "") and not (Origin.validId "a.json")),
+
+  Test.equal "a playlist is m3u8" "application/vnd.apple.mpegurl" (Origin.sniff "#EXTM3U\n"),
+  Test.equal "an init segment is mp4" "video/mp4" (Origin.sniff (strJoin "" [chr 0, chr 0, chr 0, chr 32, "ftypiso6"])),
+  Test.equal "a media segment is mp4" "video/mp4" (Origin.sniff (strJoin "" [chr 0, chr 0, chr 0, chr 24, "styp"])),
+  Test.equal "a JPEG" "image/jpeg" (Origin.sniff (strJoin "" [chr 255, chr 216, chr 255, chr 224])),
+  Test.equal "anything else is octet-stream" "application/octet-stream" (Origin.sniff "hello"),
+
+  Test.equal "IMF-fixdate at the epoch" "Thu, 01 Jan 1970 00:00:00 GMT" (Http1.imfDate 0),
+  Test.equal "IMF-fixdate, RFC 9110's example" "Sun, 06 Nov 1994 08:49:37 GMT" (Http1.imfDate 784111777),
+  Test.equal "IMF-fixdate, a leap day" "Thu, 29 Feb 2024 23:59:59 GMT" (Http1.imfDate 1709251199),
+  Test.equal "a response head" "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\n\r\n" (Http1.renderHead 206 [("Content-Length", "1")])].
