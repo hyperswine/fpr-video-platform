@@ -10,7 +10,7 @@ kind = "service"        # cli | service | sol
 entry = "src/main.fpr"
 
 [toolchain]
-fpr = "0.18.0"          # this fpr or a later compatible one; main (0.19.0-dev) also builds it
+fpr = "0.18.0"          # this fpr or a later 0.18.x; 0.19.0 also builds and tests it (README, Tests)
 
 [target]
 name = "host"

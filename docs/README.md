@@ -1,0 +1,16 @@
+# docs/: a chronological record
+
+Kind: index. Every page here is named `YYYY-MM-DD-NAME.md`, dated by the day
+it was first written, so a listing of the directory is the timeline of the
+project's thinking. A page says what was true or intended when it was
+written. A later page may supersede an earlier one without the earlier one
+being rewritten, and when two pages disagree the later date wins. The one
+exception is the status section of the design document, which is kept
+current.
+
+To add a page: name it with today's date, say near the top what kind of page
+it is, and add one line to the end of the list below. Do not rename a page
+when it changes.
+
+- [Video platform proposal](2026-12-01-VIDEO-PLATFORM-PROPOSAL.md) — the design (a copy of fprisc's draft 1); its status section says what is built and what is open.
+- [Milestone 1: static playback](2026-12-10-MILESTONE-1.md) — what milestone 1 built and decided, and what it measured.
