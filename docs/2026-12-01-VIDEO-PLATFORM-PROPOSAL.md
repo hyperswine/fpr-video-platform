@@ -24,15 +24,17 @@ Kept current. Last revised 10 Dec 2026.
   [../README.md](../README.md).
 - **Measured** in headless Chromium 149 over an emulated 5 Mbit/s link with
   20 ms added to each request:
-  - play to first frame: 0.61 s with the MSE player, 0.86 s with the
+  - play to first frame: 0.67 s with the MSE player, 0.90 s with the
     browser's own HLS;
-  - seek to playing frames: 0.70 s with the MSE player;
-  - every input acknowledged within 43 ms;
+  - seek to playing frames: 0.67 s with the MSE player;
+  - every input acknowledged within 46 ms (the first press; later inputs
+    within 17 ms);
   - the poster painted 12 ms after navigation with a warm cache;
   - no stalls.
-- **Over budget, open:** Chromium's own HLS seeks in 2.3 s against the 1.5 s
-  budget when its ABR has moved up to 720p (0.9 s when it has not). Section 2's
-  "native HLS where available" hands that player to every Chrome viewer.
+- **Over budget, open:** Chromium's own HLS seeks in 2.5 s against the 1.5 s
+  budget. On a seek its ABR moves up to 720p, and it fetches that segment and
+  the audio one after the other. Section 2's "native HLS where available"
+  hands that player to every Chrome viewer.
   Whether to keep that rule is the owner's decision (README, "Open
   decisions"); until then the browser check lists this as a known miss.
 - **Not yet built:**

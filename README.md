@@ -44,9 +44,10 @@ build/vp serve
 
 Then open <http://127.0.0.1:8080/watch/sample> (the index is `/`).
 
-- `tools/ingest.sol` encodes a 30 s sample in about 10 s and stores it under
-  `data/`. Options: `--root=`, `--id=`, `--title=`, `--seconds=`,
-  `--keep-work`.
+- `tools/ingest.sol` encodes a 30 s sample in about 17 s and stores it under
+  `data/`. The same options make the same objects, so running it again
+  stores nothing new. Options: `--root=`, `--id=`, `--title=`,
+  `--seconds=`, `--keep-work`.
 - `vp serve` serves `data/` and the player in `web/`.
 - The page uses the browser's own HLS where it has one, otherwise the MSE
   player. Add `?engine=mse` or `?engine=native` to choose.
@@ -169,9 +170,9 @@ Measured in headless Chromium 149 at 5 Mbit/s:
 
 | | MSE player | Chromium's own HLS | budget |
 |---|---|---|---|
-| play to first frame | 0.61 s | 0.86 s | 1 s |
-| seek to playing frames | 0.70 s | 0.9 to 2.3 s | 1.5 s |
-| slowest input acknowledgement | 43 ms | 42 ms | 50 ms |
+| play to first frame | 0.67 s | 0.90 s | 1 s |
+| seek to playing frames | 0.67 s | 2.5 s | 1.5 s |
+| slowest input acknowledgement (the first press) | up to 46 ms | up to 44 ms | 50 ms |
 | poster after navigation, warm cache | 12 ms | 12 ms | 200 ms |
 
 **Left:**
@@ -197,7 +198,7 @@ Measured in headless Chromium 149 at 5 Mbit/s:
     so every Chrome viewer gets Chromium's player.
   - On a seek, that player moves up to 720p when its estimate allows, then
     fetches the playlist, the 1.2 MB segment and the audio one after
-    another. That is 2.3 s against the 1.5 s budget.
+    another. That is 2.5 s against the 1.5 s budget.
   - The page cannot steer that player. The MSE player seeks in 0.7 s.
 - The options:
   1. Keep the rule and accept the miss for Chrome.
