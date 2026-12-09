@@ -79,13 +79,13 @@ turn cfg conn peer r = case ST.readUntilWithin cfg.idleMs cfg.headerBytes "\r\n\
         case Http1.parseHead raw of
           Err (status, why) ->
             _ = refuse conn status "{why}\n";
-            _ = record cfg peer "-" "-" status 0 started;
+            _ = record cfg peer "-" "-" status 0 started "";
             (False, r2)
         | Ok req ->
             resp = answer cfg req;
             sent = transmit conn (headWith req resp) resp.body;
-            _ = record cfg peer req.method req.target resp.status (Origin.bodyLength resp.body) started;
-            (sent and req.keepAlive, r2).
+            _ = record cfg peer req.method req.target resp.status (Origin.bodyLength resp.body) started (shortNote sent);
+            (completed sent and req.keepAlive, r2).
 
 # a response that ends the connection, for a request that cannot be answered
 refuse conn status msg =
@@ -100,10 +100,11 @@ headWith req resp =
     else if req.minor == 0 then [("Connection", "keep-alive")] else Nil;
   Http1.renderHead resp.status (L.append resp.headers (("Date", Http1.imfDate (C.now Unit)) :: fate)).
 
-# one line a request on stdout: peer, method, target, status, body bytes, time
-record cfg peer method target status bytes started =
+# one line a request on stdout: peer, method, target, status, body bytes, time,
+# and why the body stopped short if it did
+record cfg peer method target status bytes started note =
   if cfg.quiet then Unit
-  else print "{peer} {method} {target} {status} {bytes} {(C.monotonic Unit - started) / 1000}ms".
+  else print "{peer} {method} {target} {status} {bytes} {(C.monotonic Unit - started) / 1000}ms{note}".
 
 # ---- answering -----------------------------------------------------------------------
 
@@ -173,31 +174,43 @@ videoOf root name =
     | Ok doc -> O.Some (id, (if Pages.field "title" doc == "" then id else Pages.field "title" doc))).
 
 # ---- writing a response --------------------------------------------------------------------
-# True when the connection may carry another response.
+# Why a response stopped short: the peer went away (an aborted fetch is
+# ordinary: a player that seeks drops what it no longer needs), or this side
+# failed, which the operator is told on stderr.
+Short = Type (PeerGone String | Fault String).
 
-transmit : ST.Stream -> String -> Origin.Body -> Bool .
+# Ok when the whole response went out, so the connection may carry another.
+transmit : ST.Stream -> String -> Origin.Body -> Result Unit Short .
 transmit conn head body = case body of
     Origin.Empty -> wrote (ST.write head conn)
   | Origin.Held b -> wrote (ST.write (strcat head b) conn)
   | Origin.Slice path at n -> sendSlice conn head path at n.
 
-wrote : Result Unit String -> Bool .
-wrote r = case r of Ok _ -> True | Err _ -> False.
+wrote : Result Unit String -> Result Unit Short .
+wrote r = case r of Ok _ -> Ok Unit | Err why -> Err (PeerGone why).
+
+completed : Result Unit Short -> Bool .
+completed r = case r of Ok _ -> True | Err _ -> False.
+
+shortNote : Result Unit Short -> String .
+shortNote r = case r of
+    Ok _ -> ""
+  | Err (PeerGone why) -> " (cut short: the peer went away: {why})"
+  | Err (Fault why) -> " (cut short: {why})".
 
 # A slice of a stored file. Nothing is written until the file is open at the
 # right place, so a failure there is still a 500; once the head is out, a
 # file that ends early can only close the connection (the length was promised).
-sendSlice : ST.Stream -> String -> String -> Int -> Int -> Bool .
+sendSlice : ST.Stream -> String -> String -> Int -> Int -> Result Unit Short .
 sendSlice conn head path at n = case F.open path "r" of
-    Err why -> _ = trouble conn path why; False
+    Err why -> _ = trouble conn path why; Err (Fault why)
   | Ok src -> (case F.seek at src of
-      Err why -> _ = ST.close src; _ = trouble conn path why; False
+      Err why -> _ = ST.close src; _ = trouble conn path why; Err (Fault why)
     | Ok _ ->
         result = pumpSlice src conn head n;
         _ = ST.close src;
-        case result of
-          Ok _ -> True
-        | Err why -> _ = Sys.stderr "vp: {path}: {why}\n"; False).
+        _ = (case result of Err (Fault why) -> Sys.stderr "vp: {path}: {why}\n" | _ -> Unit);
+        result).
 
 trouble : ST.Stream -> String -> String -> Unit .
 trouble conn path why =
@@ -205,16 +218,16 @@ trouble conn path why =
   refuse conn 500 "the object cannot be read\n".
 
 # copy n bytes from src to conn, the head going out with the first piece
-pumpSlice : ST.Stream -> ST.Stream -> String -> Int -> Result Unit String .
+pumpSlice : ST.Stream -> ST.Stream -> String -> Int -> Result Unit Short .
 pumpSlice src conn head n =
   final = Sys.loop (n, head, Ok Unit) (fn st -> case st of
     (left, pending, _) ->
-      if left == 0 then (False, (0, "", if pending == "" then Ok Unit else ST.write pending conn))
+      if left == 0 then (False, (0, "", if pending == "" then Ok Unit else wrote (ST.write pending conn)))
       else case ST.read (if left < 65536 then left else 65536) src of
-          Err why -> (False, (left, pending, Err "read: {why}"))
+          Err why -> (False, (left, pending, Err (Fault "read: {why}")))
         | Ok bytes ->
-            if strlen bytes == 0 then (False, (left, pending, Err "the file ended {left} bytes early"))
+            if strlen bytes == 0 then (False, (left, pending, Err (Fault "the file ended {left} bytes early")))
             else case ST.write (strcat pending bytes) conn of
-                Err why -> (False, (left, "", Err "write: {why}"))
+                Err why -> (False, (left, "", Err (PeerGone why)))
               | Ok _ -> (True, (left - strlen bytes, "", Ok Unit)));
   case final of (_, _, result) -> result.
