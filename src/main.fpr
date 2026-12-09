@@ -1,0 +1,165 @@
+# main.fpr -- vp: the origin server and the tools of its object store.
+#
+#   vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--web=web]
+#             [--idle-ms=30000] [--header-bytes=65536] [--quiet]
+#   vp put    [--root=data] [--expect=HASH] FILE...   store files, print "HASH  FILE"
+#   vp verify [--root=data]                           re-hash every object
+#   vp probe  FILE                                    an MP4 track's codec, as JSON
+#
+# Options are --name=value (a flag is --name); "--" ends them. An option a
+# command does not know is refused, never ignored.
+
+Serve = use "serve".
+Store = use "store".
+Mp4 = use "mp4".
+Pages = use "pages".
+PR = use "std/program".
+F = use "std/file".
+J = use "std/jsondoc".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+P = use "std/path".
+
+usage = strJoin "\n" [
+  "usage: vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--web=web]",
+  "                 [--idle-ms=30000] [--header-bytes=65536] [--quiet]",
+  "       vp put    [--root=data] [--expect=HASH] FILE...",
+  "       vp verify [--root=data]",
+  "       vp probe  FILE"].
+
+main = case PR.args Unit of
+    command :: rest -> (case split rest of
+        Err why -> PR.fail 2 "vp {command}: {why}"
+      | Ok (opts, operands) -> dispatch command opts operands)
+  | Nil -> PR.fail 2 usage.
+
+dispatch : String -> List (String, String) -> List String -> Unit .
+dispatch command opts operands =
+  known = if command == "serve" then ["root", "host", "port", "web", "idle-ms", "header-bytes", "quiet"]
+    else if command == "put" then ["root", "expect"]
+    else if command == "verify" then ["root"]
+    else Nil;
+  case L.find (fn o -> case o of (name, _) -> not (L.member name known)) opts of
+    O.Some (name, _) -> PR.fail 2 (if known == Nil then usage else "vp {command}: unknown option --{name}\n{usage}")
+  | O.None ->
+      if command == "serve" then serveCommand opts operands
+      else if command == "put" then putCommand opts operands
+      else if command == "verify" then verifyCommand opts operands
+      else if command == "probe" then probeCommand operands
+      else PR.fail 2 usage.
+
+# ---- options -------------------------------------------------------------------------
+
+# (options as (name, value), operands); a flag's value is ""
+split : List String -> Result (List (String, String), List String) String .
+split args =
+  final = L.fold (fn acc a -> case acc of
+      Err why -> Err why
+    | Ok (opts, operands, ended) ->
+        if ended or not (S.startsWith "--" a) or a == "-" then Ok (opts, a :: operands, ended)
+        else if a == "--" then Ok (opts, operands, True)
+        else
+          body = S.dropLeft 2 a;
+          case S.indexOf "=" body of
+            O.Some i -> Ok ((S.left i body, S.dropLeft (i + 1) body) :: opts, operands, ended)
+          | O.None -> Ok ((body, "") :: opts, operands, ended))
+    (Ok (Nil, Nil, False)) args;
+  case final of
+    Err why -> Err why
+  | Ok (opts, operands, _) -> Ok (L.reverse opts, L.reverse operands).
+
+option : String -> String -> List (String, String) -> String .
+option name fallback opts = case L.find (fn o -> case o of (n, _) -> n == name) opts of
+    O.Some (_, v) -> v
+  | O.None -> fallback.
+
+given : String -> List (String, String) -> Bool .
+given name opts = L.any (fn o -> case o of (n, _) -> n == name) opts.
+
+# a whole number option, or the reason it is not one
+number : String -> Int -> List (String, String) -> Result Int String .
+number name fallback opts =
+  if not (given name opts) then Ok fallback
+  else case S.toInt (option name "" opts) of
+    Ok n -> if n >= 0 then Ok n else Err "--{name} must not be negative"
+  | Err _ -> Err "--{name} takes a whole number, not \"{option name "" opts}\"".
+
+# ---- vp serve ------------------------------------------------------------------------
+
+serveCommand : List (String, String) -> List String -> Unit .
+serveCommand opts operands =
+  root = option "root" "data" opts;
+  web = option "web" "web" opts;
+  host = option "host" "127.0.0.1" opts;
+  numbers = (number "port" 8080 opts, number "idle-ms" 30000 opts, number "header-bytes" 65536 opts);
+  if operands != Nil then PR.fail 2 "vp serve takes no operands\n{usage}"
+  else case numbers of
+    (Err why, _, _) -> PR.fail 2 why
+  | (_, Err why, _) -> PR.fail 2 why
+  | (_, _, Err why) -> PR.fail 2 why
+  | (Ok port, Ok idleMs, Ok headerBytes) ->
+      if port > 65535 then PR.fail 2 "--port must be at most 65535"
+      else if idleMs == 0 or headerBytes == 0 then PR.fail 2 "--idle-ms and --header-bytes must be above 0"
+      else case (Store.open root, shell web) of
+        (Err why, _) -> PR.fail 1 "vp serve: {why}"
+      | (_, Err why) -> PR.fail 1 "vp serve: {why}"
+      | (Ok _, Ok assets) ->
+          cfg = Serve.config root idleMs headerBytes (given "quiet" opts) assets;
+          case Serve.run cfg host port of
+            Err why -> PR.fail 1 "vp serve: {why}"
+          | Ok _ -> Unit.
+
+# the player's script and style, named by their hashes
+shell : String -> Result (List (String, String, String, String)) String .
+shell web = case (F.readText (P.join web "player.js"), F.readText (P.join web "player.css")) of
+    (Err why, _) -> Err "cannot read {P.join web "player.js"}: {why} (--web names the player's directory)"
+  | (_, Err why) -> Err "cannot read {P.join web "player.css"}: {why}"
+  | (Ok js, Ok css) -> Ok [
+      Pages.asset "player" "js" "text/javascript; charset=utf-8" js,
+      Pages.asset "player" "css" "text/css; charset=utf-8" css].
+
+# ---- vp put ----------------------------------------------------------------------------
+
+putCommand : List (String, String) -> List String -> Unit .
+putCommand opts files =
+  expect = if given "expect" opts then O.Some (S.toLower (option "expect" "" opts)) else O.None;
+  if files == Nil then PR.fail 2 "vp put: name the files to store\n{usage}"
+  else if O.isSome expect and L.length files != 1 then PR.fail 2 "vp put: --expect names the hash of one file"
+  else case Store.open (option "root" "data" opts) of
+    Err why -> PR.fail 1 "vp put: {why}"
+  | Ok store ->
+      failed = L.fold (fn n file -> case Store.putFile store expect file of
+          Ok h -> _ = print "{h}  {file}"; n
+        | Err why -> _ = Sys.stderr "vp put: {file}: {why}\n"; n + 1) 0 files;
+      if failed > 0 then PR.fail 1 "vp put: {failed} of {L.length files} files not stored" else Unit.
+
+# ---- vp verify -------------------------------------------------------------------------
+
+verifyCommand : List (String, String) -> List String -> Unit .
+verifyCommand opts operands =
+  if operands != Nil then PR.fail 2 "vp verify takes no operands\n{usage}"
+  else case Store.open (option "root" "data" opts) of
+    Err why -> PR.fail 1 "vp verify: {why}"
+  | Ok store -> (case Store.names store of
+      Err why -> PR.fail 1 "vp verify: {why}"
+    | Ok names ->
+        damaged = L.fold (fn n h -> case Store.verify store h of
+            Ok _ -> n
+          | Err why -> _ = print "damaged: {why}"; n + 1) 0 names;
+        _ = print "{L.length names} objects, {damaged} damaged";
+        if damaged > 0 then PR.exit 1 else Unit).
+
+# ---- vp probe --------------------------------------------------------------------------
+
+probeCommand : List String -> Unit .
+probeCommand operands = case operands of
+    [file] -> (case F.readBytes file of
+        Err why -> PR.fail 1 "vp probe: cannot read {file}: {why}"
+      | Ok bytes -> (case Mp4.probe bytes of
+          Err why -> PR.fail 1 "vp probe: {file}: {why}"
+        | Ok t -> print (J.render (J.JObj [
+            ("kind", J.JStr t.kind), ("codecs", J.JStr t.codecs),
+            ("width", J.JNum t.width), ("height", J.JNum t.height),
+            ("channels", J.JNum t.channels), ("rate", J.JNum t.rate)]))))
+  | _ -> PR.fail 2 "vp probe: name one file\n{usage}".

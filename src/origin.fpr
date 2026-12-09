@@ -4,7 +4,7 @@
 #
 # serve.fpr gathers the facts a route needs (whether an object exists, its
 # size and first bytes, a pointer's text, the app's assets) and writes what
-# these functions decide, so tests/origin.fpr checks every header without a
+# these functions decide, so tests/headers.fpr and tests/range.fpr check every header without a
 # socket or a file.
 
 Http1 = use "http1".
@@ -144,12 +144,12 @@ objectResponse method hs h facts = case facts of
                 (Held msg).
 
 # CORS preflight for /o/ and /v/: a player in another origin may send Range
-# and conditional headers
+# and conditional headers. A 204 carries no Content-Length (RFC 9110 8.6).
 preflight : { status : Int, headers : List (String, String), body : Body } .
 preflight = response 204
   [("Access-Control-Allow-Origin", "*"), ("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS"),
    ("Access-Control-Allow-Headers", "Range, If-Range, If-None-Match, If-Match"),
-   ("Access-Control-Max-Age", "86400"), ("Content-Length", "0")]
+   ("Access-Control-Max-Age", "86400")]
   Empty.
 
 # ---- video pointers: /v/<video-id> -------------------------------------------------------

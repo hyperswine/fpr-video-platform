@@ -1,0 +1,190 @@
+# The origin over a real socket, server and client in one process: keep-alive,
+# pipelining, bodies over 64 KiB, ranges, conditional requests, the pages, and
+# the refusals and timeouts that end a connection.
+Serve = use "../src/serve".
+Store = use "../src/store".
+Pages = use "../src/pages".
+Test = use "std/test".
+TCP = use "std/tcp".
+ST = use "std/stream".
+F = use "std/file".
+C = use "std/clock".
+P = use "std/path".
+O = use "std/option".
+S = use "std/string".
+L = use "std/list".
+
+# ---- a small client ------------------------------------------------------------------
+
+# a response as (status, headers with lower-case names, body)
+statusLine : String -> Int .
+statusLine line = case S.split " " line of
+    _ :: code :: _ -> (case S.toInt code of Ok n -> n | Err _ -> 0)
+  | _ -> 0.
+
+fieldOf : String -> (String, String) .
+fieldOf line = case S.indexOf ":" line of
+    O.Some i -> (S.toLower (S.left i line), S.trim (S.dropLeft (i + 1) line))
+  | O.None -> (line, "").
+
+# read one response; `bodiless` for an answer to HEAD
+response bodiless r = case ST.readUntilWithin 5000 65536 "\r\n\r\n" r of
+    (Err why, r2) -> (Err why, r2)
+  | (Ok head, r2) ->
+      lines = S.split "\r\n" head;
+      status = statusLine (O.withDefault "" (L.head lines));
+      hs = L.map fieldOf (L.drop 1 lines);
+      length = case L.find (fn kv -> case kv of (k, _) -> k == "content-length") hs of
+          O.Some (_, v) -> (case S.toInt v of Ok n -> n | Err _ -> 0)
+        | O.None -> 0;
+      if bodiless or status == 304 or status == 204 or length == 0 then (Ok (status, hs, ""), r2)
+      else case ST.readExactlyWithin 5000 length r2 of
+        (Err why, r3) -> (Err why, r3)
+      | (Ok body, r3) -> (Ok (status, hs, body), r3).
+
+exchange conn r request bodiless =
+  _ = ST.write request conn;
+  response bodiless r.
+
+get target = "GET {target} HTTP/1.1\r\nHost: test\r\n\r\n".
+getWith target extra = "GET {target} HTTP/1.1\r\nHost: test\r\n{extra}\r\n\r\n".
+
+status res = case res of Ok (s, _, _) -> s | Err _ -> 0.
+body res = case res of Ok (_, _, b) -> b | Err why -> "(error: {why})".
+header name res = case res of
+    Ok (_, hs, _) -> (case L.find (fn kv -> case kv of (k, _) -> k == name) hs of O.Some (_, v) -> v | O.None -> "")
+  | Err _ -> "".
+problem res = case res of Ok _ -> "" | Err why -> why.
+
+# the connection was closed by the server: the next read finds the end
+closedAfter r = case ST.readUntilWithin 3000 100 "\r\n\r\n" r of (Err why, _) -> why | (Ok _, _) -> "still open".
+
+# a fresh connection that sends `bytes` and reads one response
+once port bytes = case TCP.connect "127.0.0.1" port of
+    Err why -> (Err why, "")
+  | Ok c ->
+      r = ST.reader c;
+      (res, r2) = exchange c r bytes False;
+      after = closedAfter r2;
+      _ = ST.close c;
+      (res, after).
+
+# ---- the content -----------------------------------------------------------------------
+
+# an fMP4-looking object larger than one 64 KiB piece
+clipBytes = strJoin "" [chr 0, chr 0, chr 0, chr 24, "styp", S.repeat 7000 "0123456789"].
+
+pointer h = strJoin "" ["\{\"format\":1,\"id\":\"clip\",\"title\":\"A <clip>\",\"uploader\":\"test\",",
+  "\"duration_ms\":30000,\"state\":\"ready\",\"manifest\":\"{h}\",\"progressive\":\"{h}\",\"poster\":\"{h}\"}"].
+
+main =
+  root = "build/test-serve-{Sys.timeUs Unit}";
+  store = case Store.open root of Ok s -> s | Err why -> error why;
+  h = case Store.putBytes store O.None clipBytes of Ok x -> x | Err why -> error why;
+  _ = F.create (P.join root "videos");
+  _ = F.writeText (P.join (P.join root "videos") "clip.json") (pointer h);
+  assets = [Pages.asset "player" "js" "text/javascript; charset=utf-8" "console.log(1)\n",
+    Pages.asset "player" "css" "text/css; charset=utf-8" "body \{}\n"];
+  js = Pages.assetName (O.withDefault ("", "", "", "") (L.head assets));
+  cfg = Serve.config root 1000 4096 True assets;
+  l = case Serve.start cfg "127.0.0.1" 0 of Ok x -> x | Err why -> error why;
+  port = TCP.port l;
+  conn = case TCP.connect "127.0.0.1" port of Ok c -> c | Err why -> error why;
+  r0 = ST.reader conn;
+  # one connection, many requests
+  (whole, r1) = exchange conn r0 (get "/o/{h}") False;
+  (part, r2) = exchange conn r1 (getWith "/o/{h}" "Range: bytes=10-19") False;
+  (tail, r3) = exchange conn r2 (getWith "/o/{h}" "Range: bytes=-5") False;
+  (beyond, r4) = exchange conn r3 (getWith "/o/{h}" "Range: bytes=70100-") False;
+  (headed, r5) = exchange conn r4 "HEAD /o/{h} HTTP/1.1\r\nHost: test\r\n\r\n" True;
+  (fresh, r6) = exchange conn r5 (getWith "/o/{h}" "If-None-Match: \"{h}\"") False;
+  # two requests in one write: answered in order
+  _ = ST.write (strcat (get "/health") (get "/v/clip")) conn;
+  (piped1, r7) = response False r6;
+  (piped2, r8) = response False r7;
+  (watch, r9) = exchange conn r8 (get "/watch/clip") False;
+  (index, r10) = exchange conn r9 (get "/") False;
+  (script, r11) = exchange conn r10 (get "/app/{js}") False;
+  (missing, r12) = exchange conn r11 (get "/o/{S.repeat 64 "0"}") False;
+  (query, r13) = exchange conn r12 (get "/o/{h}?x=1") False;
+  (noVideo, r14) = exchange conn r13 (get "/watch/nope") False;
+  (preflight, r15) = exchange conn r14 "OPTIONS /o/{h} HTTP/1.1\r\nHost: test\r\nOrigin: http://elsewhere\r\n\r\n" False;
+  (posted, r16) = exchange conn r15 "DELETE /o/{h} HTTP/1.1\r\nHost: test\r\n\r\n" False;
+  (last, r17) = exchange conn r16 (getWith "/health" "Connection: close") False;
+  endOfKeep = closedAfter r17;
+  _ = ST.close conn;
+  # HTTP/1.0: closed unless asked to keep it
+  (old, oldAfter) = once port "GET /health HTTP/1.0\r\n\r\n";
+  keep10 = case TCP.connect "127.0.0.1" port of
+      Err why -> (Err why, Err why)
+    | Ok c ->
+        (a, ra) = exchange c (ST.reader c) "GET /health HTTP/1.0\r\nConnection: keep-alive\r\n\r\n" False;
+        (b, _) = exchange c ra "GET /health HTTP/1.0\r\n\r\n" False;
+        _ = ST.close c;
+        (a, b);
+  # requests that end their connection
+  (garbage, garbageAfter) = once port "NOT A REQUEST\r\n\r\n";
+  (noHost, _) = once port "GET / HTTP/1.1\r\n\r\n";
+  (huge, hugeAfter) = once port (getWith "/" "X-Big: {S.repeat 5000 "a"}");
+  (version, _) = once port "GET / HTTP/2.0\r\nHost: test\r\n\r\n";
+  # an idle connection is closed after idleMs; a half-sent head gets a 408
+  t0 = C.monotonic Unit;
+  idle = case TCP.connect "127.0.0.1" port of
+      Err why -> why
+    | Ok c -> why = closedAfter (ST.reader c); _ = ST.close c; why;
+  idleMs = (C.monotonic Unit - t0) / 1000;
+  (slow, _) = once port "GET / HTTP/1.1\r\nHost: te";
+  _ = TCP.stop l;
+  _ = F.removeAll root;
+  Test.run [
+    Test.equal "whole object: 200" 200 (status whole),
+    Test.equal "whole object: every byte, over 64 KiB" clipBytes (body whole),
+    Test.equal "whole object: Content-Length" (str (strlen clipBytes)) (header "content-length" whole),
+    Test.equal "whole object: sniffed as video/mp4" "video/mp4" (header "content-type" whole),
+    Test.equal "whole object: the date is there" True (S.endsWith " GMT" (header "date" whole)),
+    Test.equal "keep-alive in 1.1 needs no Connection header" "" (header "connection" whole),
+    Test.equal "range: 206" 206 (status part),
+    Test.equal "range: the ten bytes" (substr clipBytes 10 10) (body part),
+    Test.equal "range: Content-Range" "bytes 10-19/{strlen clipBytes}" (header "content-range" part),
+    Test.equal "suffix range: the last five bytes" (substr clipBytes (strlen clipBytes - 5) 5) (body tail),
+    Test.equal "range past the end: 416" 416 (status beyond),
+    Test.equal "range past the end: the size" "bytes */{strlen clipBytes}" (header "content-range" beyond),
+    Test.equal "HEAD: 200" 200 (status headed),
+    Test.equal "HEAD: the length GET would send" (str (strlen clipBytes)) (header "content-length" headed),
+    Test.equal "If-None-Match: 304" 304 (status fresh),
+    Test.equal "304: the tag again" "\"{h}\"" (header "etag" fresh),
+    Test.equal "pipelined: first" "ok\n" (body piped1),
+    Test.equal "pipelined: second is the pointer" (pointer h) (body piped2),
+    Test.equal "pointer: short cache" "public, max-age=60, stale-while-revalidate=600" (header "cache-control" piped2),
+    Test.equal "watch page: 200" 200 (status watch),
+    Test.equal "watch page: the title, escaped" True (S.contains "<h1>A &lt;clip&gt;</h1>" (body watch)),
+    Test.equal "watch page: loads the hashed script" True (S.contains "/app/{js}" (body watch)),
+    Test.equal "watch page: carries the state machine" True (S.contains "id=\"vp-machine\"" (body watch)),
+    Test.equal "index: links the video" True (S.contains "href=\"/watch/clip\"" (body index)),
+    Test.equal "asset: the script" "console.log(1)\n" (body script),
+    Test.equal "asset: immutable" "public, max-age=31536000, immutable" (header "cache-control" script),
+    Test.equal "missing object: 404" 404 (status missing),
+    Test.equal "query under /o/: 400" 400 (status query),
+    Test.equal "unknown video page: 404" 404 (status noVideo),
+    Test.equal "preflight: 204" 204 (status preflight),
+    Test.equal "preflight: any origin" "*" (header "access-control-allow-origin" preflight),
+    Test.equal "DELETE: 405" 405 (status posted),
+    Test.equal "DELETE: Allow" "GET, HEAD, OPTIONS" (header "allow" posted),
+    Test.equal "Connection: close is answered" "close" (header "connection" last),
+    Test.equal "Connection: close then closes" "closed" endOfKeep,
+    Test.equal "1.0: answered" 200 (status old),
+    Test.equal "1.0: says close" "close" (header "connection" old),
+    Test.equal "1.0: then closes" "closed" oldAfter,
+    Test.equal "1.0 keep-alive: kept" "keep-alive" (header "connection" (case keep10 of (a, _) -> a)),
+    Test.equal "1.0 keep-alive: a second request" 200 (status (case keep10 of (_, b) -> b)),
+    Test.equal "garbage: 400" 400 (status garbage),
+    Test.equal "garbage: closed" "closed" garbageAfter,
+    Test.equal "1.1 without Host: 400" 400 (status noHost),
+    Test.equal "head over --header-bytes: 431" 431 (status huge),
+    Test.equal "431: closed" "closed" hugeAfter,
+    Test.equal "HTTP/2.0 in a 1.x request line: 505" 505 (status version),
+    Test.equal "idle: closed by the server" "closed" idle,
+    Test.that "idle: after about idleMs ({idleMs} ms)" (idleMs >= 900 and idleMs < 3500),
+    Test.equal "half a head: 408" 408 (status slow),
+    Test.equal "no client errors" "" (strJoin "" (L.map problem [whole, part, tail, beyond, headed, fresh, piped1, piped2, watch, index, script]))
+  ].

@@ -1,0 +1,220 @@
+# serve.fpr -- the origin's connections: HTTP/1.1 with keep-alive and
+# pipelining, one actor per connection (std/tcp), bodies streamed from the
+# store in 64 KiB pieces.
+#
+# What to answer is decided by origin.fpr's pure functions; this file only
+# gathers the facts they need (an object's size and first bytes, a pointer's
+# text, the list of videos) and writes the result.
+#
+# Policy settings, each a flag of `vp serve` (none is a fixed limit):
+#   idleMs       how long a connection may sit without a complete request
+#                head before it is closed (408 when part of a head came)
+#   headerBytes  the most bytes a request head may take (431 beyond it); a
+#                head must be held whole to be parsed, so some bound is needed
+#                and the operator sets it
+# Request bodies are never read: every route is GET, HEAD or OPTIONS, and a
+# request that carries a body is answered and its connection closed.
+
+Http1 = use "http1".
+Origin = use "origin".
+Pages = use "pages".
+Store = use "store".
+F = use "std/file".
+ST = use "std/stream".
+TCP = use "std/tcp".
+C = use "std/clock".
+J = use "std/jsondoc".
+P = use "std/path".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+
+# ---- configuration -------------------------------------------------------------------
+# root: the data directory (objects/ and videos/); assets: the app shell's
+# files as Pages.asset makes them, the player script first, then its style.
+
+config : String -> Int -> Int -> Bool -> List (String, String, String, String) -> { root : String, idleMs : Int, headerBytes : Int, quiet : Bool, assets : List (String, String, String, String), js : String, css : String } .
+config root idleMs headerBytes quiet assets =
+  names = L.map Pages.assetName assets;
+  { root = root, idleMs = idleMs, headerBytes = headerBytes, quiet = quiet, assets = assets,
+    js = O.withDefault "" (L.get 0 names), css = O.withDefault "" (L.get 1 names) }.
+
+# ---- starting ------------------------------------------------------------------------
+
+# Listen and serve in an actor of its own. Answers the Listener: TCP.port
+# says which port it got (0 asks for any free one) and TCP.stop ends it.
+start cfg host port = case TCP.listen host port of
+    Err why -> Err "cannot listen on {host}:{port}: {why}"
+  | Ok l ->
+      _ = spawn (fn self -> _ = TCP.serve l (fn conn peer -> connection cfg conn peer); Unit);
+      Ok l.
+
+# Listen and serve in this actor until accepting fails for good.
+run cfg host port = case TCP.listen host port of
+    Err why -> Err "cannot listen on {host}:{port}: {why}"
+  | Ok l ->
+      _ = print "vp: serving {cfg.root} at http://{host}:{TCP.port l}/";
+      Err "accepting stopped: {TCP.serve l (fn conn peer -> connection cfg conn peer)}".
+
+# ---- one connection ------------------------------------------------------------------
+# Each turn reads one request head, answers it, and goes on while both sides
+# keep the connection. Bytes past a head (a pipelined request) stay in the
+# Reader for the next turn.
+
+connection cfg conn peer =
+  _ = Sys.loop (ST.reader conn) (fn r -> turn cfg conn peer r);
+  Unit.
+
+turn cfg conn peer r = case ST.readUntilWithin cfg.idleMs cfg.headerBytes "\r\n\r\n" r of
+    (Err why, r2) ->
+      _ = if S.startsWith "no separator" why then refuse conn 431 "request header fields too large\n"
+        else if why == "timed out" and ST.buffered r2 > 0 then refuse conn 408 "request timeout\n"
+        else Unit;
+      (False, r2)
+  | (Ok raw, r2) ->
+      # empty lines before a request line are ignored (RFC 9112 2.2)
+      if Http1.dropLeadingCrlf raw == "" then (True, r2)
+      else
+        started = C.monotonic Unit;
+        case Http1.parseHead raw of
+          Err (status, why) ->
+            _ = refuse conn status "{why}\n";
+            _ = record cfg peer "-" "-" status 0 started;
+            (False, r2)
+        | Ok req ->
+            resp = answer cfg req;
+            sent = transmit conn (headWith req resp) resp.body;
+            _ = record cfg peer req.method req.target resp.status (Origin.bodyLength resp.body) started;
+            (sent and req.keepAlive, r2).
+
+# a response that ends the connection, for a request that cannot be answered
+refuse conn status msg =
+  resp = Origin.text status msg;
+  _ = ST.write (strcat (Http1.renderHead status (L.append resp.headers
+    [("Date", Http1.imfDate (C.now Unit)), ("Connection", "close")])) msg) conn;
+  Unit.
+
+# the status line and headers, with Date and the connection's fate
+headWith req resp =
+  fate = if not req.keepAlive then [("Connection", "close")]
+    else if req.minor == 0 then [("Connection", "keep-alive")] else Nil;
+  Http1.renderHead resp.status (L.append resp.headers (("Date", Http1.imfDate (C.now Unit)) :: fate)).
+
+# one line a request on stdout: peer, method, target, status, body bytes, time
+record cfg peer method target status bytes started =
+  if cfg.quiet then Unit
+  else print "{peer} {method} {target} {status} {bytes} {(C.monotonic Unit - started) / 1000}ms".
+
+# ---- answering -----------------------------------------------------------------------
+
+answer cfg req =
+  r = Origin.route req.path req.query;
+  if req.method == "OPTIONS" and req.target == "*" then
+    Origin.response 200 [("Allow", "GET, HEAD, OPTIONS"), ("Content-Length", "0")] Origin.Empty
+  else if not (L.member req.method (Origin.allowed r)) then Origin.notAllowed r
+  else if req.method == "OPTIONS" then Origin.preflight
+  else Origin.forMethod req.method (respond cfg req r).
+
+respond cfg req r = case r of
+    Origin.Object h -> Origin.objectResponse req.method req.headers h (objectFacts cfg.root h)
+  | Origin.Pointer id -> Origin.pointerResponse req.method req.headers (pointerText cfg.root id)
+  | Origin.Watch id -> (case pointerText cfg.root id of
+        O.None -> page 404 (Pages.problem cfg.css "There is no video called \"{id}\".")
+      | O.Some json -> Origin.pageResponse req.method req.headers (Pages.watch cfg.js cfg.css id json))
+  | Origin.Index -> Origin.pageResponse req.method req.headers (Pages.index cfg.css (videos cfg.root))
+  | Origin.Asset name -> Origin.assetResponse req.method req.headers name cfg.assets
+  | Origin.Health -> Origin.text 200 "ok\n"
+  | Origin.NotFound -> Origin.text 404 "not found\n"
+  | Origin.QueryRefused -> Origin.text 400 "an object URL has no query string\n".
+
+# an HTML page that is not cached (an error page)
+page status html = Origin.response status
+  [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", Origin.cacheControl Origin.Uncached),
+   ("Content-Length", str (strlen html))]
+  (Origin.Held html).
+
+# ---- facts from the data directory -------------------------------------------------------
+
+# (path, size, first bytes) of a stored object; its first bytes give its media type
+objectFacts : String -> String -> O.Option (String, Int, String) .
+objectFacts root h =
+  if not (Store.validHash h) then O.None
+  else
+    path = Store.objectPath (Store.Store root) h;
+    case F.info path of
+      Err _ -> O.None
+    | Ok i -> if i.kind != "file" then O.None else O.Some (path, i.size, firstBytes path).
+
+firstBytes : String -> String .
+firstBytes path = case F.withOpen path "r" (fn s -> ST.read 16 s) of Ok b -> b | Err _ -> "".
+
+pointerPath : String -> String -> String .
+pointerPath root id = P.join (P.join root "videos") "{id}.json".
+
+pointerText : String -> String -> O.Option String .
+pointerText root id =
+  if not (Origin.validId id) then O.None
+  else case F.readText (pointerPath root id) of Ok t -> O.Some t | Err _ -> O.None.
+
+# every video with a pointer: (id, title), sorted by id
+videos : String -> List (String, String) .
+videos root = case F.list (P.join root "videos") of
+    Err _ -> Nil
+  | Ok names -> L.filterMap (fn n -> videoOf root n) names.
+
+videoOf : String -> String -> O.Option (String, String) .
+videoOf root name =
+  id = if S.endsWith ".json" name then S.left (strlen name - 5) name else "";
+  if not (Origin.validId id) then O.None
+  else case pointerText root id of
+    O.None -> O.None
+  | O.Some json -> (case J.parse json of
+      Err _ -> O.Some (id, id)
+    | Ok doc -> O.Some (id, (if Pages.field "title" doc == "" then id else Pages.field "title" doc))).
+
+# ---- writing a response --------------------------------------------------------------------
+# True when the connection may carry another response.
+
+transmit : ST.Stream -> String -> Origin.Body -> Bool .
+transmit conn head body = case body of
+    Origin.Empty -> wrote (ST.write head conn)
+  | Origin.Held b -> wrote (ST.write (strcat head b) conn)
+  | Origin.Slice path at n -> sendSlice conn head path at n.
+
+wrote : Result Unit String -> Bool .
+wrote r = case r of Ok _ -> True | Err _ -> False.
+
+# A slice of a stored file. Nothing is written until the file is open at the
+# right place, so a failure there is still a 500; once the head is out, a
+# file that ends early can only close the connection (the length was promised).
+sendSlice : ST.Stream -> String -> String -> Int -> Int -> Bool .
+sendSlice conn head path at n = case F.open path "r" of
+    Err why -> _ = trouble conn path why; False
+  | Ok src -> (case F.seek at src of
+      Err why -> _ = ST.close src; _ = trouble conn path why; False
+    | Ok _ ->
+        result = pumpSlice src conn head n;
+        _ = ST.close src;
+        case result of
+          Ok _ -> True
+        | Err why -> _ = Sys.stderr "vp: {path}: {why}\n"; False).
+
+trouble : ST.Stream -> String -> String -> Unit .
+trouble conn path why =
+  _ = Sys.stderr "vp: {path}: {why}\n";
+  refuse conn 500 "the object cannot be read\n".
+
+# copy n bytes from src to conn, the head going out with the first piece
+pumpSlice : ST.Stream -> ST.Stream -> String -> Int -> Result Unit String .
+pumpSlice src conn head n =
+  final = Sys.loop (n, head, Ok Unit) (fn st -> case st of
+    (left, pending, _) ->
+      if left == 0 then (False, (0, "", if pending == "" then Ok Unit else ST.write pending conn))
+      else case ST.read (if left < 65536 then left else 65536) src of
+          Err why -> (False, (left, pending, Err "read: {why}"))
+        | Ok bytes ->
+            if strlen bytes == 0 then (False, (left, pending, Err "the file ended {left} bytes early"))
+            else case ST.write (strcat pending bytes) conn of
+                Err why -> (False, (left, "", Err "write: {why}"))
+              | Ok _ -> (True, (left - strlen bytes, "", Ok Unit)));
+  case final of (_, _, result) -> result.

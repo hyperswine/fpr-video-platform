@@ -81,6 +81,7 @@ main = Test.run [
   Test.equal "HEAD keeps the length and drops the body" (O.Some "1000", Origin.Empty) (hdr "content-length" (Origin.forMethod "HEAD" ok), bodyOf (Origin.forMethod "HEAD" ok)),
   Test.equal "405 names the methods allowed" (O.Some "GET, HEAD, OPTIONS") (hdr "allow" (Origin.notAllowed (Origin.Object h))),
   Test.equal "preflight allows Range" (O.Some "Range, If-Range, If-None-Match, If-Match") (hdr "access-control-allow-headers" Origin.preflight),
+  Test.equal "a 204 has no Content-Length (RFC 9110 8.6)" O.None (hdr "content-length" Origin.preflight),
 
   Test.equal "/o/<hash> is an object" (Origin.Object h) (Origin.route "/o/{h}" ""),
   Test.equal "a query under /o/ is refused" Origin.QueryRefused (Origin.route "/o/{h}" "v=2"),

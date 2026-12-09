@@ -1,0 +1,139 @@
+# mp4.fpr -- what an fMP4 init segment says about its track: the codec
+# string a player passes to MediaSource and HLS puts in CODECS (RFC 6381),
+# and the picture size or audio layout.
+#
+#   Mp4 = use "mp4".
+#   Mp4.probe bytes    # Ok { kind = "video", codecs = "avc1.64001f", width = 1280, height = 720, ... }
+#
+# The input is treated as hostile (section 6.3): every read is bounds-checked,
+# every box size is checked against its parent, and the walk follows one
+# fixed path (moov/trak/mdia/minf/stbl/stsd), so nothing recurses on what the
+# file says. This is the first piece of milestone 4's validating parser.
+
+B = use "std/binary".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+E = use "std/encoding".
+
+u8 : String -> Int -> Int .
+u8 b at = case B.u8 at b of O.Some v -> v | O.None -> 0.
+u16 : String -> Int -> Int .
+u16 b at = case B.u16be at b of O.Some v -> v | O.None -> 0.
+u32 : String -> Int -> Int .
+u32 b at = case B.u32be at b of O.Some v -> v | O.None -> 0.
+
+# the boxes in bytes [from, to): (type, start of payload, end)
+children : String -> Int -> Int -> Result (List (String, Int, Int)) String .
+children b from to =
+  (_, res) = Sys.loop (from, Ok Nil) (fn st -> case st of
+      (at, Err e) -> (False, (at, Err e))
+    | (at, Ok acc) ->
+        if at >= to then (False, (at, Ok (L.reverse acc)))
+        else if at + 8 > to then (False, (at, Err "a box header is cut off at byte {at}"))
+        else
+          size32 = u32 b at;
+          kind = substr b (at + 4) 4;
+          header = if size32 == 1 then 16 else 8;
+          size = if size32 == 1 then (if at + 16 > to then 0 else u32 b (at + 8) * 4294967296 + u32 b (at + 12))
+            else if size32 == 0 then to - at else size32;
+          if size < header or at + size > to then (False, (at, Err "box {kind} at byte {at} has an impossible size {size}"))
+          else (True, (at + size, Ok ((kind, at + header, at + size) :: acc))));
+  res.
+
+# the first child box of that type in [from, to): (payload start, end)
+child : String -> String -> Int -> Int -> Result (Int, Int) String .
+child kind b from to = case children b from to of
+    Err e -> Err e
+  | Ok boxes -> (case L.find (fn x -> case x of (k, _, _) -> k == kind) boxes of
+      O.Some (_, s, e) -> Ok (s, e)
+    | O.None -> Err "no {kind} box").
+
+# follow a path of box types from the top level
+descend : String -> List String -> Result (Int, Int) String .
+descend b path = L.fold (fn acc kind -> case acc of
+    Err e -> Err e
+  | Ok (s, e) -> child kind b s e) (Ok (0, strlen b)) path.
+
+hex2 : Int -> String .
+hex2 n = E.hexInt 2 n.
+
+# ---- the probe ------------------------------------------------------------------------
+
+probe : String -> Result { kind : String, codecs : String, width : Int, height : Int, channels : Int, rate : Int } String .
+probe b = case descend b ["moov", "trak", "mdia", "minf", "stbl", "stsd"] of
+    Err e -> Err e
+  | Ok (s, e) ->
+      # stsd: version and flags, an entry count, then the sample entries
+      if s + 8 > e then Err "stsd is cut off"
+      else case children b (s + 8) e of
+        Err why -> Err why
+      | Ok Nil -> Err "stsd has no sample entry"
+      | Ok ((kind, es, ee) :: _) ->
+          if kind == "avc1" or kind == "avc3" then avc b kind es ee
+          else if kind == "mp4a" then aac b es ee
+          else Err "unsupported sample entry {kind} (this profile is H.264 and AAC)".
+
+# VisualSampleEntry: 78 bytes of fields (ISO 14496-12 12.1.3), then boxes;
+# avcC starts with version, profile, compatibility flags and level (14496-15)
+avc : String -> String -> Int -> Int -> Result { kind : String, codecs : String, width : Int, height : Int, channels : Int, rate : Int } String .
+avc b kind es ee =
+  if es + 78 > ee then Err "{kind} sample entry is cut off"
+  else case child "avcC" b (es + 78) ee of
+    Err why -> Err why
+  | Ok (cs, ce) ->
+      if cs + 4 > ce then Err "avcC is cut off"
+      else if u8 b cs != 1 then Err "avcC version {u8 b cs} is not 1"
+      else Ok { kind = "video", codecs = "{kind}.{hex2 (u8 b (cs + 1))}{hex2 (u8 b (cs + 2))}{hex2 (u8 b (cs + 3))}",
+                width = u16 b (es + 24), height = u16 b (es + 26), channels = 0, rate = 0 }.
+
+# AudioSampleEntry: 28 bytes of fields, then esds (ISO 14496-14), whose
+# descriptors name the object type and, inside it, the audio object type
+aac : String -> Int -> Int -> Result { kind : String, codecs : String, width : Int, height : Int, channels : Int, rate : Int } String .
+aac b es ee =
+  if es + 28 > ee then Err "mp4a sample entry is cut off"
+  else case child "esds" b (es + 28) ee of
+    Err why -> Err why
+  | Ok (cs, ce) -> (case audioTypes b (cs + 4) ce of
+      Err why -> Err why
+    | Ok (oti, aot) -> Ok { kind = "audio", codecs = "mp4a.{hex2 oti}.{aot}", width = 0, height = 0,
+                            channels = u16 b (es + 16), rate = u32 b (es + 24) / 65536 }).
+
+# a descriptor at `at`: (tag, start of contents, end); the length is 1 to 4
+# bytes of 7 bits each, high bit set on all but the last
+descriptor : String -> Int -> Int -> Result (Int, Int, Int) String .
+descriptor b at limit =
+  (n, len, done) = Sys.loop (0, 0, False) (fn st -> case st of (i, acc, _) ->
+    if i >= 4 or at + 1 + i >= limit then (False, (i, acc, False))
+    else
+      c = u8 b (at + 1 + i);
+      if c >= 128 then (True, (i + 1, acc * 128 + (c - 128), False))
+      else (False, (i + 1, acc * 128 + c, True)));
+  start = at + 1 + n;
+  if not done then Err "a descriptor length at byte {at} is cut off or too long"
+  else if start + len > limit then Err "a descriptor at byte {at} runs past its box"
+  else Ok (u8 b at, start, start + len).
+
+# ES_Descriptor (3) > DecoderConfigDescriptor (4) > DecoderSpecificInfo (5)
+audioTypes : String -> Int -> Int -> Result (Int, Int) String .
+audioTypes b from to = case descriptor b from to of
+    Err why -> Err why
+  | Ok (tag, s, e) ->
+      if tag != 3 then Err "esds does not start with an ES descriptor"
+      else
+        flags = u8 b (s + 2);
+        skip = (if band flags 128 != 0 then 2 else 0)
+          + (if band flags 64 != 0 then 1 + u8 b (s + 3) else 0)
+          + (if band flags 32 != 0 then 2 else 0);
+        case descriptor b (s + 3 + skip) e of
+          Err why -> Err why
+        | Ok (tag2, s2, e2) ->
+            if tag2 != 4 or s2 + 13 > e2 then Err "no decoder configuration in esds"
+            else case descriptor b (s2 + 13) e2 of
+              Err why -> Err why
+            | Ok (tag3, s3, e3) ->
+                if tag3 != 5 or s3 + 1 > e3 then Err "no audio specific configuration in esds"
+                else
+                  first = BITSHIFTR (u8 b s3) 3;
+                  aot = if first == 31 then 32 + band (BITSHIFTR (u16 b s3) 5) 63 else first;
+                  Ok (u8 b s2, aot).
