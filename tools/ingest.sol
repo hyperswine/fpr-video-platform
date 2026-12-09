@@ -78,9 +78,16 @@ sound : Int -> List String .
 sound seconds = ["-f", "lavfi", "-i", "sine=frequency=440:beep_factor=4:sample_rate=48000:duration={seconds}"].
 
 # H.264 High, a keyframe every 96 frames (4 s at 24 fps) and nowhere else, so
-# every rendition's segments start at the same instants
+# every rendition's segments start at the same instants.
+#
+# One thread per encoder. With a VBV cap, x264's rate control gives different
+# bytes from run to run when an encoder uses several threads. The same
+# pattern should make the same objects: the store is append-only, so a second
+# ingest would otherwise add a second copy of every segment. encodeVideo puts
+# every encoder in one ffmpeg command, which runs them side by side.
 h264 : Int -> List String .
 h264 kbps = ["-vf", "noise=alls=8:allf=t,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
+  "-threads", "1",
   "-profile:v", "high", "-b:v", "{kbps}k", "-maxrate", "{kbps * 11 / 10}k", "-bufsize", "{kbps * 2}k",
   "-g", "96", "-keyint_min", "96", "-sc_threshold", "0"].
 
@@ -93,13 +100,27 @@ hls dir = ["-f", "hls", "-hls_time", "4", "-hls_playlist_type", "vod", "-hls_seg
 rungName : (String, Int, Int, Int) -> String .
 rungName r = case r of (name, _, _, _) -> name.
 
-encodeRung : String -> Int -> (String, Int, Int, Int) -> String .
-encodeRung work seconds r = case r of (name, w, h, kbps) -> encodeVideo work seconds name w h kbps.
+announce : (String, Int, Int, Int) -> Unit .
+announce r = case r of (name, w, h, kbps) -> print "encoding {name}: {w}x{h} at {kbps} kbit/s".
 
-encodeVideo : String -> Int -> String -> Int -> Int -> Int -> String .
-encodeVideo work seconds name w h kbps =
-  _ = print "encoding {name}: {w}x{h} at {kbps} kbit/s";
-  ffmpeg (L.append (picture w h seconds) (L.append (h264 kbps) (L.append ["-an"] (hls "{work}/{name}")))).
+rungPicture : Int -> (String, Int, Int, Int) -> List String .
+rungPicture seconds r = case r of (_, w, h, _) -> picture w h seconds.
+
+# the output for the rung that is input i
+rungOutput : String -> Int -> (String, Int, Int, Int) -> List String .
+rungOutput work i r = case r of (name, _, _, kbps) ->
+  L.concat [["-map", "{i}:v"], h264 kbps, ["-an"], hls "{work}/{name}"].
+
+# Every video file in one ffmpeg command: each rung, then the progressive MP4.
+# The inputs are one picture per rung, the progressive's picture, then the sound.
+encodeVideo : String -> Int -> String .
+encodeVideo work seconds =
+  n = L.length ladder;
+  inputs = L.concat [L.concatMap (fn r -> rungPicture seconds r) ladder, picture 1280 720 seconds, sound seconds];
+  rungs = L.concat (L.indexedMap (fn i r -> rungOutput work i r) ladder);
+  progressive = L.concat [["-map", "{n}:v", "-map", "{n + 1}:a"], h264 2500, aacArgs,
+    ["-movflags", "+faststart", "{work}/progressive.mp4"]];
+  ffmpeg (L.concat [inputs, rungs, progressive]).
 
 # ---- playlists ---------------------------------------------------------------------------
 
@@ -221,12 +242,11 @@ argv =
    _ = ensureVp (setting "FPR" "fpr");
    _ = capture ["rm", "-rf", work];
    _ = capture (L.append ["mkdir", "-p", "{work}/audio"] (L.map (fn r -> "{work}/{rungName r}") ladder));
-   _ = L.map (fn r -> encodeRung work seconds r) ladder;
-   _ = print "encoding audio: AAC-LC at 128 kbit/s";
+   _ = L.map announce ladder;
+   _ = print "encoding the progressive MP4 (720p, faststart)";
+   _ = encodeVideo work seconds;
+   _ = print "encoding audio (AAC-LC at 128 kbit/s) and the poster";
    _ = ffmpeg (L.append (sound seconds) (L.append ["-vn"] (L.append aacArgs (hls "{work}/audio"))));
-   _ = print "encoding the progressive MP4 (720p, faststart) and the poster";
-   _ = ffmpeg (L.append (picture 1280 720 seconds) (L.append (sound seconds)
-     (L.append (h264 2500) (L.append aacArgs ["-movflags", "+faststart", "{work}/progressive.mp4"]))));
    _ = ffmpeg (L.append (picture 1280 720 1) ["-frames:v", "1", "-q:v", "3", "{work}/poster.jpg"]);
    dirs = L.append (L.map (fn r -> "{work}/{rungName r}") ladder) ["{work}/audio"];
    media = L.append (L.concatMap filesOf dirs) ["{work}/progressive.mp4", "{work}/poster.jpg"];
