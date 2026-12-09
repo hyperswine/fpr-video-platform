@@ -5,8 +5,8 @@ Abr = use "../src/abr".
 Test = use "std/test".
 L = use "std/list".
 
-# the sample's ladder (tools/ingest.sol): (height, bit/s)
-ladder = [(240, 400000), (480, 1200000), (720, 3000000)].
+# the ladder of section 4.1, as tools/ingest.sol encodes it: (height, bit/s)
+ladder = [(360, 600000), (720, 2500000), (1080, 5000000)].
 
 pick bufferMs samples viewportH current saveData = Abr.choose
   { bufferMs = bufferMs, samples = samples, viewportH = viewportH, current = current, saveData = saveData } ladder.
@@ -45,7 +45,7 @@ step trace segments s =
       else s;
   # the next fetch, while there is room for it
   b = if a.left == 0 and a.fetched < segments and a.buffer < goalMs then
-        next = pick a.buffer a.samples 720 a.current False;
+        next = pick a.buffer a.samples 1080 a.current False;
         size = Abr.bandwidthAt next ladder * segmentMs / 1000;
         { a | current = next, left = size, fetchBits = size, fetchStart = a.t + stepMs,
               switches = a.switches + (if next != a.current then 1 else 0),
@@ -72,7 +72,7 @@ traces = [
   ("steady 5 Mbit/s", fn t -> 5000000),
   ("steady 1 Mbit/s", fn t -> 1000000),
   ("6 Mbit/s, then 800 kbit/s from 40 s", fn t -> if t < 40000 then 6000000 else 800000),
-  ("3 and 1.5 Mbit/s, 10 s each", fn t -> if (t / 10000) % 2 == 0 then 3000000 else 1500000),
+  ("4 and 2 Mbit/s, 10 s each", fn t -> if (t / 10000) % 2 == 0 then 4000000 else 2000000),
   ("600 kbit/s, then 8 Mbit/s from 30 s", fn t -> if t < 30000 then 600000 else 8000000),
   ("5 Mbit/s with 10 s at 200 kbit/s from 60 s", fn t -> if t >= 60000 and t < 70000 then 200000 else 5000000)].
 
@@ -94,27 +94,28 @@ main =
     # the viewport cap
     Test.equal "viewport 0: lowest" 0 (Abr.viewportCap 0 ladder),
     Test.equal "viewport 200: lowest" 0 (Abr.viewportCap 200 ladder),
-    Test.equal "viewport 360: the 480 one" 1 (Abr.viewportCap 360 ladder),
-    Test.equal "viewport 720: the 720 one" 2 (Abr.viewportCap 720 ladder),
+    Test.equal "viewport 360: the 360 one" 0 (Abr.viewportCap 360 ladder),
+    Test.equal "viewport 480: the 720 one" 1 (Abr.viewportCap 480 ladder),
+    Test.equal "viewport 1080: the 1080 one" 2 (Abr.viewportCap 1080 ladder),
     Test.equal "viewport 2160: the tallest" 2 (Abr.viewportCap 2160 ladder),
     # the rules
     Test.equal "starts at the lowest" 0 (pick 0 Nil 720 0 False),
     Test.equal "up with over 10 s and an estimate that covers the next" 1 (pick 12000 [5000000, 5000000] 720 0 False),
-    Test.equal "one step at a time, though two are covered" 1 (pick 12000 [9000000] 720 0 False),
+    Test.equal "one step at a time, though two are covered" 1 (pick 12000 [9000000] 1080 0 False),
     Test.equal "not up at 10 s exactly" 0 (pick 10000 [5000000] 720 0 False),
     Test.equal "not up when the estimate falls short" 0 (pick 20000 [1000000] 720 0 False),
-    Test.equal "down with under 5 s, at least one step" 1 (pick 4000 [5000000] 720 2 False),
-    Test.equal "down to what the estimate covers" 0 (pick 8000 [600000] 720 2 False),
-    Test.equal "stays between 5 and 10 s when covered" 1 (pick 7000 [2000000] 720 1 False),
+    Test.equal "down with under 5 s, at least one step" 1 (pick 4000 [9000000] 1080 2 False),
+    Test.equal "down to what the estimate covers" 0 (pick 8000 [600000] 1080 2 False),
+    Test.equal "stays between 5 and 10 s when covered" 1 (pick 7000 [4000000] 1080 1 False),
     Test.equal "stays when there are no samples yet" 1 (pick 1000 Nil 720 1 False),
-    Test.equal "never taller than the viewport needs" 1 (pick 20000 [9000000] 360 2 False),
+    Test.equal "never taller than the viewport needs" 0 (pick 20000 [9000000] 360 2 False),
     Test.equal "Save-Data caps at the second" 1 (pick 20000 [90000000] 1080 1 True),
     Test.equal "Save-Data still allows the first step up" 1 (pick 20000 [90000000] 1080 0 True),
     Test.equal "an empty ladder answers 0" 0 (Abr.choose { bufferMs = 0, samples = Nil, viewportH = 0, current = 3, saveData = False } Nil),
-    Test.equal "a current past the ladder comes back to it" 2 (pick 6000 [9000000] 720 7 False),
+    Test.equal "a current past the ladder comes back to it" 2 (pick 6000 [9000000] 1080 7 False),
     # the replay
-    Test.equal "steady 5 Mbit/s reaches the top" 2 (top steady5),
-    Test.that "steady 5 Mbit/s: two switches up, none back ({switches steady5})" (switches steady5 == 2),
+    Test.equal "steady 5 Mbit/s settles on 720p (1080p needs over 6.25)" 1 (top steady5),
+    Test.that "steady 5 Mbit/s: one switch up, none back ({switches steady5})" (switches steady5 == 1),
     Test.that "first segment within 1 s at 5 Mbit/s ({startup steady5} ms)" (startup steady5 <= 1000),
     Test.equal "steady 1 Mbit/s stays at the lowest" 0 (top steady1),
     Test.equal "a link that improves is used" 2 (top rampUp),
