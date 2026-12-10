@@ -4,24 +4,41 @@ A low-volume video platform written in FP-RISC. The design is
 [docs/2026-12-01-VIDEO-PLATFORM-PROPOSAL.md](docs/2026-12-01-VIDEO-PLATFORM-PROPOSAL.md);
 its status section says what is built.
 
-What exists now is milestone 1, **static playback**:
+What exists now is milestone 1, **static playback**, rewritten as a std/live
+application with **no hand-written web code**: no HTML, CSS or JavaScript
+anywhere in the repository's application (one exception, below).
 
 - **Object store.** Content-addressed and append-only. Every object is named
   by the SHA-256 of its bytes, checked as it is written.
-- **Origin.** An HTTP/1.1 origin in FP-RISC with Range, conditional requests
-  and keep-alive.
+- **One application on one port.** `vp serve` is a std/live application
+  (FP-RISC 0.20.0). Route handlers in front of its pages serve the objects
+  (`/o/`) with Range, conditional requests and keep-alive, the video
+  pointers (`/v/`) and `/health`.
+- **Pages in std/ui and std/media.** The index and `/watch/ID` are std/ui
+  pages drawn per session; links between them keep the document. The video
+  is std/media's: its engine plays through MSE (or the browser's own HLS
+  where MSE cannot), checks every object against its hash, and runs this
+  application's state machine and ABR. A page without scripts shows the
+  browser's own controls and plays the progressive MP4.
+- **The ABR in the page.** `src/abr.fpr` builds the rendition rule as a
+  std/clientcalc expression that the page evaluates at every segment; the
+  tests evaluate the same expression natively and compare it with the rules
+  written as a plain function.
 - **Sample video.** A Sol script makes it from a generated test pattern.
-- **Watch page.** The player runs the design's state machine, plays through
-  a small MSE player (or the browser's own HLS where MSE cannot play the
-  stream), and picks renditions with a pure ABR function.
 - **Checks.** Tests, plus a browser check of the timing budgets.
+
+[docs/2026-12-10-MILESTONE-2-ON-STD-LIVE.md](docs/2026-12-10-MILESTONE-2-ON-STD-LIVE.md)
+says what the port changed and deleted, and what it measured.
 
 ## Quick start
 
 You need:
 
-- FP-RISC 0.18.0 or 0.19.0 as `fpr` (from fprmeta). Nothing here needs a
-  main-only feature.
+- FP-RISC 0.20.0 as `fpr` (from fprmeta): std/live's routes and route
+  handlers and std/media are new in it. Until it is released, build with an
+  fprisc checkout at 0.20.0-dev: `FPR_HOME=$FPRISC $FPRISC/fpr ...` in place
+  of `fpr ...` below. That compiler refuses the project's 0.20.0 pin, so run
+  the tests by name with it (`fpr run tests/abr.fpr` and so on).
 - ffmpeg with libx264 and the aac encoder, for the sample.
 
 From a fresh clone:
@@ -44,72 +61,79 @@ build/vp serve
 
 Then open <http://127.0.0.1:8080/watch/sample> (the index is `/`).
 
-- `tools/ingest.sol` encodes a 30 s sample in about 17 s and stores it under
-  `data/`. The same options make the same objects, so running it again
-  stores nothing new. Options: `--root=`, `--id=`, `--title=`,
-  `--seconds=`, `--keep-work`.
-- `vp serve` serves `data/` and the player in `web/`.
-- The page uses the MSE player wherever the browser's MSE can play the
-  stream, and the browser's own HLS otherwise. Add `?engine=mse` or
-  `?engine=native` to choose.
+- `tools/ingest.sol` encodes a 30 s sample and stores it under `data/`. The
+  same options make the same objects, so running it again stores nothing
+  new. Options: `--root=`, `--id=`, `--title=`, `--seconds=`, `--keep-work`.
+- `vp serve` serves `data/`. It reads the pointers in `data/videos/` at
+  start and every 5 s after, so a new ingest shows up without a restart.
+- std/media uses MSE wherever the browser's MSE can play the stream, and the
+  browser's own HLS otherwise. Add `?media-engine=mse`, `native` or
+  `progressive` to choose.
 
 The `vp` command:
 
 ```text
-vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--web=web]
-          [--idle-ms=30000] [--header-bytes=65536] [--quiet]
+vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--quiet]
 vp put    [--root=data] [--expect=HASH] FILE...   store files, print their hashes
 vp verify [--root=data]                          re-hash every object, report damage
 vp probe  FILE                                   codecs and size of an MP4 init segment, as JSON
 ```
 
-`--idle-ms` and `--header-bytes` are policy settings. A connection idle that
-long is closed; one that has sent half a head by then gets 408. A head
-larger than `--header-bytes` gets 431. Port 0 picks a free port, and the
-first line printed says which.
+Port 0 picks a free port, and the line `vp: serving ROOT at URL` says which.
+`--quiet` drops the line per object request. std/live keeps its state (none
+that lasts) in `ROOT/live.kvlog`.
+
+`vp serve` lost two options with the port. `--web` named the player's
+directory, which is gone. `--idle-ms` and `--header-bytes` set how long a
+connection may sit idle and how large a request head may be; std/live now
+reads every request head before it knows which handler it is for, with
+std/http's limits (10 s, 64 KiB), so the options could no longer mean what
+they said.
+
+A watch page needs the player to have been built for its ladder: std/media
+runs the ABR rule unrolled over the renditions, and `vp serve` builds it for
+the largest ladder among the videos it finds at start. A video ingested
+later with more renditions gets a page that says so (and its MP4 link)
+until the server is restarted.
 
 ## Layout
 
 | path | what it is |
 |---|---|
 | `src/store.fpr` | the object store (section 4.3) |
+| `src/app.fpr` | the std/live application: model, update, the engine's configuration, the route handlers |
+| `src/pages.fpr` | the index and the watch page, in std/ui and std/media |
+| `src/catalogue.fpr` | the videos, read from their pointers |
+| `src/serve.fpr` | the route handlers: `/o/`, `/v/`, `/health`, bodies streamed from the store |
+| `src/origin.fpr` | the handlers' routes and the cache header table of section 4.2 |
 | `src/http1.fpr` | HTTP/1.1 as pure functions: request heads, ranges, conditional requests, response heads |
-| `src/origin.fpr` | routes and the cache header table of section 4.2 |
-| `src/serve.fpr` | the connection loop: keep-alive, pipelining, streaming bodies |
-| `src/pages.fpr` | the watch page and the index; hashed asset names |
-| `src/machine.fpr` | the player's state machine (section 7.1), as data the page embeds |
-| `src/abr.fpr` | the rendition choice (section 7.2), a pure function |
+| `src/machine.fpr` | the player's state machine (section 7.1), a `Media.Machine` |
+| `src/abr.fpr` | the rendition choice (section 7.2), a clientcalc expression |
 | `src/mp4.fpr` | reads codecs from an MP4 init segment, for the playlists' CODECS |
 | `src/main.fpr` | the `vp` command |
-| `web/player.js`, `web/player.css` | the player |
 | `tools/ingest.sol` | makes and publishes the sample video |
-| `tools/abr-vectors.fpr` | ABR cases for the browser check |
 | `tools/check-browser.sol` | runs the browser check against a fresh origin |
 | `tests/*.fpr` | the FP-RISC tests |
+| `tests/lib/` | the ABR rules as a plain function (the oracle) and the cases they are compared on |
 | `tests/browser/playback.cjs` | the browser check itself (Playwright) |
 
 ## Tests
 
 ```bash
-fpr test
+fpr test tests/*.fpr
 ```
 
-That runs the eight test files, 302 checks:
+That runs the eight test files, 292 checks:
 
 - the store;
 - request heads, ranges and every response header, without a socket;
-- the origin over a real socket: keep-alive, pipelining, an 8 MB body, a
-  peer that leaves mid-body, refusals and timeouts;
-- the state machine;
-- the ABR rules and a replay of six network traces;
+- the whole application over a real socket: the route handlers'
+  keep-alive, pipelining, an 8 MB body, a peer that leaves mid-body and the
+  refusals; the pages' first paint, as a browser without scripts reads it;
+- the state machine, as std/media judges it;
+- the ABR: the page's expression against the rules on 2018 cases, each rule,
+  and a replay of six network traces through the expression;
 - the MP4 probe.
-
-Under 0.19.0, `fpr test` refuses the project, because `fpr.toml` pins 0.18.0
-(see the gaps below). Name the files instead:
-
-```bash
-fpr test tests/*.fpr
-```
 
 ### The browser check
 
@@ -134,28 +158,23 @@ export NODE_PATH=$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/
 export CHROME_BIN=$HOME/Library/Caches/ms-playwright/chromium_headless_shell-1228/chrome-headless-shell-mac-arm64/chrome-headless-shell
 ```
 
-It builds `vp`, serves the store on a free port and plays the video in
-headless Chromium over an emulated 5 Mbit/s link with 20 ms added to each
-request. It checks section 7.3's budgets on the engine the page picks in
-Chromium, which is the MSE player:
+It builds `vp` with `$FPR` (default `fpr`), serves the store on a free port
+and checks, in headless Chromium, reading std/media's metric marks:
 
-- navigation to the poster with a warm cache;
-- play to first frame;
-- seek to playing frames;
-- every input's acknowledgement;
-- no stalls.
+- an object Range request (206), a suffix range, and 416 past the end;
+- the page without scripts: the browser's own controls, the progressive MP4
+  and the poster;
+- the index's link to the watch page, and back, keeping the document;
+- three times, over an emulated 5 Mbit/s link with 20 ms added to each
+  request: MSE's first frame (budget 1 s, median), a keyboard seek that
+  plays on, a seek into media not yet fetched (budget 1.5 s, median), the
+  session hearing Playing (the page's play count rises by one), a keyboard
+  pause, and every input acknowledged within 50 ms;
+- an object that does not hash to its name stopping playback with an
+  integrity error, and Retry playing.
 
-Chromium's own HLS is measured the same way. Its misses are printed for
-information, since no Chromium viewer gets it. On both engines the check
-also covers the end and replay, a keyboard pause and every transition
-against `src/machine.fpr`. Once, it checks that `web/player.js`'s
-`choose()` answers what `src/abr.fpr` does on 516 cases. Options:
-`--root=`, `--video=`, `--runs=` (default 3). Results go to
+Options: `--root=`, `--video=`, `--runs=` (default 3). Results go to
 `build/browser-check.json`.
-
-A missed budget fails the check unless the `KNOWN` list in
-`tests/browser/playback.cjs` names it with a reason; known misses are printed
-on every run. None is listed.
 
 ## Milestone 1: what it covers and what is left
 
@@ -173,7 +192,9 @@ on every run. None is listed.
 [docs/2026-12-10-MILESTONE-1.md](docs/2026-12-10-MILESTONE-1.md) has the
 details, the decisions taken while building, and the measurements.
 
-Measured in headless Chromium 149 at 5 Mbit/s:
+Measured in headless Chromium 149 at 5 Mbit/s, with milestone 1's own player
+(`web/player.js`, deleted since; the std/media figures are in
+[docs/2026-12-10-MILESTONE-2-ON-STD-LIVE.md](docs/2026-12-10-MILESTONE-2-ON-STD-LIVE.md)):
 
 | | MSE player | Chromium's own HLS (for information) | budget |
 |---|---|---|---|
@@ -190,8 +211,9 @@ Measured in headless Chromium 149 at 5 Mbit/s:
 - **Trace replay in the browser.** The browser check uses one fixed link.
   7.3's harness replays traces; for now the rebuffer budget is checked by
   replaying traces through `src/abr.fpr` in `tests/abr.fpr`.
-- **Playback reports** (section 13). Metrics stay in the page, in
-  `window.vpMetrics`.
+- **Playback reports** (section 13). std/media can send them (opt-in,
+  anonymous); this application does not ask for them yet. Metrics stay in
+  the page as std/media's `media:*` marks.
 - **Upload validation** (6.3). The store checks hashes, not media.
 - **Safari is untested.** Playwright's WebKit is not installed here.
 - **Milestones 2 to 8.**
@@ -206,56 +228,56 @@ Measured in headless Chromium 149 at 5 Mbit/s:
   fetches the playlist, the 1.2 MB segment and the audio one after another.
   That is 2.5 s against the 1.5 s budget, and the page cannot steer it. The
   MSE player seeks in 0.7 s.
-- So `pickEngine` in `web/player.js` picks the MSE player wherever the
+- So the player picked the MSE player wherever the
   browser's MSE, or ManagedMediaSource, can play section 4.1's format. The
   browser's own HLS is used only where neither can, as on iPhones before
   iOS 17.1.
 - Desktop Safari has MSE, so it gets the MSE player too. Safari is untested
-  either way.
+  either way. std/media's engine makes the same choice.
 - This supersedes section 2's rule.
   [docs/2026-12-10-MILESTONE-1.md](docs/2026-12-10-MILESTONE-1.md) records
   it.
 
 ## FP-RISC and std gaps hit
 
-References are to the fprisc repository at v0.19.0.
+Milestone 1 had its own HTTP/1.1 server because std/http closed every
+connection, and a hand-written JavaScript twin of the ABR because nothing
+carried an FP-RISC function to the page. std/live's route handlers and
+std/media (fprisc 0.20.0) removed both. What is left, and what the port hit:
 
-**Missing pieces that shaped the code:**
-
-- **`std/http` serves one request per connection.**
-  - `std/http.fpr:144` writes `connection: close` on every response, and
-    the client does the same (`:253`). Bodies are held whole.
-  - Section 12 needs keep-alive, so the origin has its own HTTP/1.1
-    (`src/http1.fpr`, `src/serve.fpr`) on `std/tcp` and `std/stream`.
+- **std/ui has no link to an address that is not a page.** `UI.link` is
+  std/view's `nav`, which std/live turns into a move between pages; a link to
+  an object (the MP4) would be routed as a page. `src/pages.fpr`'s `download`
+  uses std/ui's element escape hatch (`UI.element "a"` with an `href`), the
+  only place the application names an HTML tag.
+- **clientcalc has no fold and no let.** The ABR is unrolled over the last
+  five samples and over the ladder, so the page's expression has a bound
+  fixed when `vp serve` starts (the largest ladder it finds), and the
+  estimate's subexpression is repeated wherever it is used.
+- **std/http's request has no HTTP version and checks no Host.** The route
+  handlers read the head with std/stream and parse it with `src/http1.fpr`
+  so HTTP/1.0 still closes unless asked, and 505 and 400 are still sent.
+- **std/live reads a request's head before the handler sees it,** with
+  std/http's fixed limits: a head over 64 KiB or 10 s idle ends the
+  connection without the 431 or 408 the old server sent, and
+  `OPTIONS *` is answered as a page.
+- **A routed page is always 200.** `/watch/nope` says there is no such video,
+  with status 200 (it was 404), and pages are not cached (decision D4).
+- **Records across modules.** A signature or a codec outside the module that
+  declares a record cannot name it: `Media.Machine`, `Catalogue.Entry` and
+  the model go without signatures, and the catalogue travels in a message
+  as plain tuples.
 - **No fsync and no exclusive create.**
   - Neither `std/file.fpr` nor `std/os.fpr` has fsync or O_EXCL.
   - The store renames a fully written, hash-checked file into place, but a
     machine crash soon after a write can leave a short object on some file
     systems. A second write of the same bytes notices; `vp verify` finds it.
   - Temporary names are made unique with the hash and a microsecond clock.
-- **Waiting for bytes is polling.**
-  - `std/stream.fpr:41-54` (`readGo`, `backoff`): a read that finds nothing
-    sleeps from 0.1 ms, doubling up to 10 ms.
-  - `std/tcp.fpr:33-42`: accept backs off up to 4 ms.
-  - The `Within` reads, which the origin's idle and header timeouts need,
-    poll this way. `readerOn` (`std/stream.fpr:298`) waits on a poller but
-    takes no deadline.
-  - So a request on an idle keep-alive connection can wait up to 10 ms
-    before the origin sees it.
-- **No path from FP-RISC to the page for the ABR function.**
-  - `std/clientcalc.fpr` lowers small expressions to JavaScript, but its
-    list expressions (`:15-26`) have no map or fold, which a harmonic mean
-    needs.
-  - `std/javascript.fpr` is a syntax backend, not a compiler from FP-RISC
-    functions.
-  - So `web/player.js` carries a hand-written twin of `src/abr.fpr`. The
-    browser check compares the two on every case of
-    `tools/abr-vectors.fpr`.
 - **The digest's state type cannot be named.**
   - `std/digest.fpr:25-33` types its streaming functions with `Sha.State`.
-  - `std/sha` is a builtin-layer module (`std/layers.tsv:31`), so a base
-    program cannot write a signature that mentions it.
-  - The store's hashing helpers go without signatures.
+  - `std/sha` is a builtin-layer module, so a base program cannot write a
+    signature that mentions it. The store's hashing helpers go without
+    signatures.
 - **Sol has no immediate binary read** (fprisc
   `docs/2026-12-04-SOL-EFFECTS-SHARP-EDGES.md`, section 1). The ingest
   leaves hashing to `vp put`, which is the store's own code anyway.
@@ -301,11 +323,15 @@ References are to the fprisc repository at v0.19.0.
 
 ## Toolchains
 
-Everything builds and passes on FP-RISC 0.18.0 (the pin) and on 0.19.0,
-including the browser check. No main-only feature is used.
+`fpr.toml` pins FP-RISC 0.20.0. Until 0.20.0 is released this was built
+and tested with an fprisc checkout at 0.20.0-dev (origin/main `0c51238f`).
+0.19.0 cannot build it: std/live's routes and std/media are new.
 
 ## Where it runs
 
 The repository is public at <https://github.com/hyperswine/fpr-video-platform>.
-A build of it, with the sample video, is served at
-<https://video.cswine.cloud/watch/sample>.
+A build of milestone 1 (the static pages and `web/player.js`), with the
+sample video, is served at <https://video.cswine.cloud/watch/sample>. This
+version is not deployed. Deploying it needs FP-RISC 0.20.0 on the mini and
+WebSocket upgrade headers for `/ws` in the Linode's nginx site, as
+pos.cswine.cloud has; sessions live in the mini's memory.

@@ -41,6 +41,16 @@ Kept current. Last revised 10 Dec 2026.
     stream, and native HLS only where it cannot. This supersedes section 2's
     rule; [2026-12-10-MILESTONE-1.md](2026-12-10-MILESTONE-1.md) records the
     decision.
+- **10 Dec 2026: milestone 1 ported to std/live, std/ui and std/media**
+  (fprisc's `docs/2026-12-10-VIDEO-PLATFORM-ON-STD-LIVE.md`, decisions D1 B,
+  D2, D4, D5, D6). No hand-written web code is left: `web/` and the HTML
+  pages are gone, the ABR is a clientcalc expression the page evaluates,
+  and objects are std/live route handlers on the pages' port. Pages are
+  drawn per session and not cached at the edge (this supersedes the entry
+  HTML row of 4.2), and `/ws` needs WebSocket upgrades through the proxy.
+  Not deployed yet. [2026-12-10-MILESTONE-2-ON-STD-LIVE.md](2026-12-10-MILESTONE-2-ON-STD-LIVE.md)
+  has the details and the measurements (first frame 0.77 s, seek 0.78 s,
+  slowest input 38 ms).
 - **Not yet built:**
   - Seek preview thumbnails. 7.3's 50 ms row needs the sprite sheet of 4.1;
     that is milestone 2.
