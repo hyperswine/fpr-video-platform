@@ -1,0 +1,104 @@
+# catalogue.fpr -- the videos the origin serves, read from their pointers.
+#
+# A pointer is ROOT/videos/ID.json (design section 4.2; tools/ingest.sol
+# writes them):
+#
+#   { "format": 1, "id": "sample", "title": "...", "uploader": "...",
+#     "duration_ms": 30000, "state": "ready",
+#     "manifest": HASH, "progressive": HASH, "poster": HASH,
+#     "captions": [{ "object": HASH, "lang": "en", "label": "English" }] }   (captions optional)
+#
+# Each video also carries the number of renditions its multivariant playlist
+# offers (`rungs`): std/media's engine runs src/abr.fpr's rule, unrolled over
+# the ladder, and `vp serve` builds it for the largest ladder it has.
+
+Store = use "store".
+F = use "std/file".
+J = use "std/jsondoc".
+P = use "std/path".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+
+Caption = Record { object : String, lang : String, label : String }.
+Entry = Record { id : String, title : String, uploader : String, duration : Int,
+  manifest : String, progressive : String, poster : String, captions : List Caption, rungs : Int }.
+
+# A video ID: letters, digits, '-' and '_'. It names the pointer's file, so
+# its length is bounded by the file system's name limit (255 bytes, less
+# ".json"), not by a choice made here.
+validId : String -> Bool .
+validId id = strlen id > 0 and strlen id <= 250 and
+  S.allChars (fn c -> (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95) id.
+
+pointerPath : String -> String -> String .
+pointerPath root id = P.join (P.join root "videos") "{id}.json".
+
+# a pointer's text, or None when the ID is not a valid one or has no pointer
+pointerText : String -> String -> O.Option String .
+pointerText root id =
+  if not (validId id) then O.None
+  else case F.readText (pointerPath root id) of Ok t -> O.Some t | Err _ -> O.None.
+
+# a text field of a pointer document, or "" when it has none
+field : String -> J.Json -> String .
+field name doc = case J.get name doc of Ok (J.JStr t) -> t | _ -> "".
+
+number : String -> J.Json -> Int .
+number name doc = case J.get name doc of Ok (J.JNum n) -> n | _ -> 0.
+
+captionsOf : J.Json -> List Caption .
+captionsOf doc = case J.get "captions" doc of
+    Ok (J.JArr items) -> L.filterMap (fn c ->
+        if Store.validHash (field "object" c) then O.Some { object = field "object" c, lang = field "lang" c, label = field "label" c }
+        else O.None) items
+  | _ -> Nil.
+
+# how many variant streams a multivariant playlist names (0 when it cannot be read)
+rungsIn : String -> Int .
+rungsIn playlist = L.count (fn line -> S.startsWith "#EXT-X-STREAM-INF:" line) (S.split "\n" playlist).
+
+rungsOf : String -> String -> Int .
+rungsOf root h =
+  if not (Store.validHash h) then 0
+  else case F.readText (Store.objectPath (Store.Store root) h) of Ok t -> rungsIn t | Err _ -> 0.
+
+# the video with this ID, from its pointer document's text and the number of
+# renditions its manifest names
+entryOf : String -> String -> Int -> Entry .
+entryOf id json rungs = case J.parse json of
+    Err _ -> { id = id, title = id, uploader = "", duration = 0, manifest = "", progressive = "", poster = "", captions = Nil, rungs = rungs }
+  | Ok doc ->
+      title = field "title" doc;
+      { id = id, title = (if title == "" then id else title), uploader = field "uploader" doc,
+        duration = number "duration_ms" doc, manifest = field "manifest" doc, progressive = field "progressive" doc,
+        poster = field "poster" doc, captions = captionsOf doc, rungs = rungs }.
+
+# what the catalogue is made from, as it is on disk: (ID, the pointer's text,
+# the renditions its manifest names) for every video with a pointer, sorted
+# by ID. (Plain text and numbers, so it can travel in a std/live message.)
+read : String -> List (String, String, Int) .
+read root = case F.list (P.join root "videos") of
+    Err _ -> Nil
+  | Ok names -> L.sortBy S.compare (fn r -> case r of (id, _, _) -> id) (L.filterMap (fn n -> load root n) names).
+
+load : String -> String -> O.Option (String, String, Int) .
+load root name =
+  id = if S.endsWith ".json" name then S.left (strlen name - 5) name else "";
+  case pointerText root id of
+    O.None -> O.None
+  | O.Some json -> O.Some (id, json, (case J.parse json of Ok doc -> rungsOf root (field "manifest" doc) | Err _ -> 0)).
+
+entries : List (String, String, Int) -> List Entry .
+entries raw = L.map (fn r -> case r of (id, json, rungs) -> entryOf id json rungs) raw.
+
+# every video with a pointer, sorted by ID
+scan : String -> List Entry .
+scan root = entries (read root).
+
+find : String -> List Entry -> O.Option Entry .
+find id videos = L.find (fn v -> v.id == id) videos.
+
+# the largest ladder in a catalogue (at least 1)
+most : List Entry -> Int .
+most videos = L.fold (fn m v -> if v.rungs > m then v.rungs else m) 1 videos.

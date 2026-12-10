@@ -1,18 +1,21 @@
+profile extbase.
 # main.fpr -- vp: the origin server and the tools of its object store.
 #
-#   vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--web=web]
-#             [--idle-ms=30000] [--header-bytes=65536] [--quiet]
+#   vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--quiet]
 #   vp put    [--root=data] [--expect=HASH] FILE...   store files, print "HASH  FILE"
 #   vp verify [--root=data]                           re-hash every object
 #   vp probe  FILE                                    an MP4 track's codec, as JSON
 #
 # Options are --name=value (a flag is --name); "--" ends them. An option a
 # command does not know is refused, never ignored.
+#
+# `vp serve` is one std/live application on one port (app.fpr): the pages,
+# std/media's player, and route handlers for the objects (/o/), the pointers
+# (/v/) and /health. std/live keeps its (empty) state in ROOT/live.kvlog.
 
-Serve = use "serve".
+App = use "app".
 Store = use "store".
 Mp4 = use "mp4".
-Pages = use "pages".
 PR = use "std/program".
 F = use "std/file".
 J = use "std/jsondoc".
@@ -22,8 +25,7 @@ O = use "std/option".
 P = use "std/path".
 
 usage = strJoin "\n" [
-  "usage: vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--web=web]",
-  "                 [--idle-ms=30000] [--header-bytes=65536] [--quiet]",
+  "usage: vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--quiet]",
   "       vp put    [--root=data] [--expect=HASH] FILE...",
   "       vp verify [--root=data]",
   "       vp probe  FILE"].
@@ -36,7 +38,7 @@ main = case PR.args Unit of
 
 dispatch : String -> List (String, String) -> List String -> Unit .
 dispatch command opts operands =
-  known = if command == "serve" then ["root", "host", "port", "web", "idle-ms", "header-bytes", "quiet"]
+  known = if command == "serve" then ["root", "host", "port", "quiet"]
     else if command == "put" then ["root", "expect"]
     else if command == "verify" then ["root"]
     else Nil;
@@ -90,34 +92,17 @@ number name fallback opts =
 serveCommand : List (String, String) -> List String -> Unit .
 serveCommand opts operands =
   root = option "root" "data" opts;
-  web = option "web" "web" opts;
   host = option "host" "127.0.0.1" opts;
-  numbers = (number "port" 8080 opts, number "idle-ms" 30000 opts, number "header-bytes" 65536 opts);
   if operands != Nil then PR.fail 2 "vp serve takes no operands\n{usage}"
-  else case numbers of
-    (Err why, _, _) -> PR.fail 2 why
-  | (_, Err why, _) -> PR.fail 2 why
-  | (_, _, Err why) -> PR.fail 2 why
-  | (Ok port, Ok idleMs, Ok headerBytes) ->
+  else case number "port" 8080 opts of
+    Err why -> PR.fail 2 why
+  | Ok port ->
       if port > 65535 then PR.fail 2 "--port must be at most 65535"
-      else if idleMs == 0 or headerBytes == 0 then PR.fail 2 "--idle-ms and --header-bytes must be above 0"
-      else case (Store.open root, shell web) of
-        (Err why, _) -> PR.fail 1 "vp serve: {why}"
-      | (_, Err why) -> PR.fail 1 "vp serve: {why}"
-      | (Ok _, Ok assets) ->
-          cfg = Serve.config root idleMs headerBytes (given "quiet" opts) assets;
-          case Serve.run cfg host port of
-            Err why -> PR.fail 1 "vp serve: {why}"
-          | Ok _ -> Unit.
-
-# the player's script and style, named by their hashes
-shell : String -> Result (List (String, String, String, String)) String .
-shell web = case (F.readText (P.join web "player.js"), F.readText (P.join web "player.css")) of
-    (Err why, _) -> Err "cannot read {P.join web "player.js"}: {why} (--web names the player's directory)"
-  | (_, Err why) -> Err "cannot read {P.join web "player.css"}: {why}"
-  | (Ok js, Ok css) -> Ok [
-      Pages.asset "player" "js" "text/javascript; charset=utf-8" js,
-      Pages.asset "player" "css" "text/css; charset=utf-8" css].
+      else case Store.open root of
+        Err why -> PR.fail 1 "vp serve: {why}"
+      | Ok _ -> App.run { root = root, host = host, port = port, quiet = given "quiet" opts,
+          state = P.join root "live.kvlog",
+          ready = (fn p -> print "vp: serving {root} at http://{host}:{p}/") }.
 
 # ---- vp put ----------------------------------------------------------------------------
 

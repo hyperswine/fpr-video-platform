@@ -1,122 +1,104 @@
-# pages.fpr -- the app shell: the watch page, the index, and the assets they
-# load, as text.
+profile extbase.
+# pages.fpr -- the pages, in std/ui and std/media: the list of videos and the
+# watch page. No HTML, CSS or JavaScript here: std/ui lays the pages out,
+# std/media draws the video, its controls and its engine.
 #
-# The watch page carries what the first paint needs (the title, the poster's
-# object URL, the plain MP4 for a page without scripts) and the player's state
-# machine as JSON (machine.fpr), so the player has one definition of its
-# states: this one. Assets are named by their hash (section 4.2: immutable).
+# The watch page shows the video (Media.screen: the engine and std's controls
+# with scripts, the browser's own controls and the progressive MP4 without),
+# its title, uploader and plays, a link to the MP4 and one back to the list.
+# The Player record (a client field) is what the controls are bound to, so an
+# input is acknowledged in the page without a trip to the server.
+#
+# (No signature here names a std/media record: one outside std/media cannot,
+# fprisc's docs/2026-12-10-STD-MEDIA.md, "Friction found".)
 
-J = use "std/jsondoc".
-D = use "std/digest".
+Catalogue = use "catalogue".
+Media = use "std/media".
+UI = use "std/ui".
+G = use "std/view".
 S = use "std/string".
 L = use "std/list".
 O = use "std/option".
-Machine = use "machine".
 
-# ---- text --------------------------------------------------------------------------
+# where a session's page is
+Page = Type (Index | Watch String | Missing String).
 
-escape : String -> String .
-escape s = s |> S.replace "&" "&amp;" |> S.replace "<" "&lt;" |> S.replace ">" "&gt;"
-  |> S.replace "\"" "&quot;" |> S.replace "'" "&#39;".
+# the page an address names
+pageAt : String -> Page .
+pageAt url =
+  at = strIndexOf "?" url;
+  path = if at < 0 then url else S.left at url;
+  rest = S.dropLeft 7 path;
+  if path == "/" then Index
+  else if S.startsWith "/watch/" path and rest != "" and strIndexOf "/" rest < 0 then Watch rest
+  else Missing path.
 
-# JSON inside a <script> element: no "</" can end the element early
-scriptJson : String -> String .
-scriptJson s = S.replace "</" "<\\/" s.
+# the client's own state: the player record std/media keeps current
+Client = Record { player : Media.Player }.
 
-# ---- assets ------------------------------------------------------------------------
-# An asset is (name served under /app/, media type, bytes, SHA-256).
+object : String -> String .
+object h = "/o/{h}".
 
-asset : String -> String -> String -> String -> (String, String, String, String) .
-asset stem ext mediaType bytes =
-  h = D.sha256 bytes;
-  ("{stem}-{h}.{ext}", mediaType, bytes, h).
+# the Video std/media plays, from a catalogue entry
+videoOf entry = { Media.clip | id = entry.id, label = entry.title,
+  manifest = object entry.manifest, progressive = object entry.progressive,
+  poster = (if entry.poster == "" then "" else object entry.poster),
+  duration = entry.duration, preload = Media.PreloadMetadata,
+  tracks = L.map (fn c -> { Media.caption | src = object c.object, lang = c.lang, label = c.label }) entry.captions }.
 
-assetName : (String, String, String, String) -> String .
-assetName a = case a of (n, _, _, _) -> n.
-
-# ---- pointers ----------------------------------------------------------------------
-
-# a text field of a pointer document, or "" when it has none
-field : String -> J.Json -> String .
-field name doc = case J.get name doc of Ok (J.JStr t) -> t | _ -> "".
-
-number : String -> J.Json -> Int .
-number name doc = case J.get name doc of Ok (J.JNum n) -> n | _ -> 0.
-
-# ---- pages -------------------------------------------------------------------------
-
-head : String -> String -> String -> String .
-head title css extra = strJoin "\n" [
-  "<!doctype html>",
-  "<html lang=\"en\">",
-  "<head>",
-  "<meta charset=\"utf-8\">",
-  "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
-  "<title>{escape title}</title>",
-  "<link rel=\"stylesheet\" href=\"/app/{css}\">",
-  extra,
-  "</head>"].
-
-# the player page for one video; `json` is its pointer document
-watch : String -> String -> String -> String -> String .
-watch js css id json = case J.parse json of
-    Err why -> problem css "This video's description cannot be read: {why}"
-  | Ok doc ->
-      title = field "title" doc;
-      poster = field "poster" doc;
-      progressive = field "progressive" doc;
-      strJoin "\n" [
-        head title css (strJoin "\n" [
-          "<link rel=\"preload\" href=\"/v/{escape id}\" as=\"fetch\" crossorigin=\"anonymous\">",
-          "<script type=\"module\" src=\"/app/{js}\"></script>"]),
-        "<body>",
-        "<main class=\"page\">",
-        "<div class=\"vp\" data-video=\"{escape id}\" data-state=\"Idle\" tabindex=\"0\">",
-        "  <div class=\"vp-stage\">",
-        "    <video class=\"vp-video\" playsinline preload=\"none\"></video>",
-        "    <img class=\"vp-poster\" src=\"/o/{escape poster}\" alt=\"\">",
-        "    <button class=\"vp-big\" type=\"button\" aria-label=\"Play\"><span></span></button>",
-        "    <div class=\"vp-spinner\" aria-hidden=\"true\"></div>",
-        "    <div class=\"vp-message\" role=\"status\"></div>",
-        "  </div>",
-        "  <div class=\"vp-bar\">",
-        "    <button class=\"vp-toggle\" type=\"button\" aria-label=\"Play\"></button>",
-        "    <span class=\"vp-time\">0:00 / {clock (number "duration_ms" doc)}</span>",
-        "    <input class=\"vp-seek\" type=\"range\" min=\"0\" max=\"{number "duration_ms" doc}\" step=\"100\" value=\"0\" aria-label=\"Seek\">",
-        "    <span class=\"vp-rendition\" title=\"Rendition\"></span>",
-        "    <button class=\"vp-mute\" type=\"button\" aria-label=\"Mute\"></button>",
-        "    <button class=\"vp-full\" type=\"button\" aria-label=\"Full screen\"></button>",
-        "  </div>",
-        "  <noscript><video controls preload=\"metadata\" src=\"/o/{escape progressive}\" poster=\"/o/{escape poster}\"></video></noscript>",
-        "</div>",
-        "<h1>{escape title}</h1>",
-        "<p class=\"meta\">{escape (field "uploader" doc)} · <a href=\"/o/{escape progressive}\">MP4</a> · <a href=\"/\">all videos</a></p>",
-        "<script type=\"application/json\" id=\"vp-machine\">{scriptJson Machine.json}</script>",
-        "</main>",
-        "</body>",
-        "</html>",
-        ""].
-
-# minutes and seconds of a duration in milliseconds
+# minutes and seconds of a duration in milliseconds, as std/media's clock writes it
 clock : Int -> String .
-clock ms =
-  s = ms / 1000;
-  "{s / 60}:{if s % 60 < 10 then "0" else ""}{s % 60}".
+clock ms = Media.timeText Media.clock ms.
 
-# the list of videos: (id, title) -- a stand-in for the catalogue of milestone 3
-index : String -> List (String, String) -> String .
-index css videos = strJoin "\n" [
-  head "Videos" css "",
-  "<body>",
-  "<main class=\"page\">",
-  "<h1>Videos</h1>",
-  if videos == Nil then "<p>No videos yet: <code>fpr sol tools/ingest.sol</code> makes the sample.</p>"
-  else strJoin "\n" (L.append ["<ul class=\"videos\">"]
-    (L.append (L.map (fn v -> case v of (id, title) -> "<li><a href=\"/watch/{escape id}\">{escape title}</a></li>") videos) ["</ul>"])),
-  "</main>",
-  "</body>",
-  "</html>",
-  ""].
+plays : Int -> String .
+plays n = if n == 1 then "1 play" else "{n} plays".
 
-problem : String -> String -> String .
-problem css msg = strJoin "\n" [head "Video" css "", "<body><main class=\"page\"><p>{escape msg}</p></main></body></html>", ""].
+# an ordinary link, for an object: std/ui's links are to the application's
+# own pages (View.nav), which an object is not
+download : String -> String -> G.Node .
+download url label = UI.element "a" [G.Att "href" url] [G.Txt label].
+
+frame : List G.Node -> G.Node .
+frame kids = UI.page UI.day { UI.stack | gap = 4, pad = 4, fill = UI.Broad } kids.
+
+# ---- the list of videos ---------------------------------------------------------------
+
+index videos = frame [
+  UI.label { UI.txt | size = UI.Title } "Videos",
+  if videos == Nil then UI.text { UI.txt | tone = UI.Muted } "No videos yet: fpr sol tools/ingest.sol makes the sample."
+  else UI.vstack { UI.stack | gap = 3 } (L.map row videos)].
+
+row v = UI.hstack { UI.stack | gap = 3, align = UI.Center } [
+  (if v.poster == "" then UI.none Unit
+   else Media.image { Media.still | src = object v.poster, alt = "", width = 160, height = 90 } Nil),
+  UI.vstack { UI.stack | gap = 1 } [
+    UI.link { UI.txt | size = UI.Heading, tone = UI.Accent } "/watch/{v.id}" v.title,
+    UI.text { UI.txt | tone = UI.Muted } (if v.uploader == "" then clock v.duration else "{v.uploader} · {clock v.duration}")]].
+
+# ---- the watch page -------------------------------------------------------------------
+
+# `engine` is std/media's, built for ladders of up to `most` renditions
+watch engine most entry count = frame [
+  UI.vstackWith { UI.stack | gap = 3 } (G.locals @Client { player = Media.initial engine (videoOf entry) })
+    (L.append (player engine most entry) [
+      UI.label { UI.txt | size = UI.Title } entry.title,
+      UI.hstack { UI.stack | gap = 2, align = UI.Center, wrap = True } [
+        UI.text { UI.txt | tone = UI.Muted } (if entry.uploader == "" then plays count else "{entry.uploader} · {plays count}"),
+        UI.space Unit,
+        Media.renditionLabel { UI.txt | tone = UI.Muted, tabular = True } @Client.player],
+      UI.hstack { UI.stack | gap = 3 } [
+        download (object entry.progressive) "MP4",
+        UI.link { UI.txt | tone = UI.Accent } "/" "All videos"]])].
+
+# the screen, or why this video cannot play here
+player engine most entry =
+  if entry.rungs > most then [
+    UI.text { UI.txt | tone = UI.Danger }
+      "This video has {entry.rungs} renditions and the player was built for at most {most}: restart vp serve to play it adaptively. The MP4 below plays as it is."]
+  else [Media.screen @Client.player (videoOf entry) (Media.controls engine @Client.player)].
+
+missing : String -> G.Node .
+missing what = frame [
+  UI.label { UI.txt | size = UI.Title } "Not found",
+  UI.text UI.txt what,
+  UI.link { UI.txt | tone = UI.Accent } "/" "All videos"].

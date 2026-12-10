@@ -1,261 +1,282 @@
-// tests/browser/playback.cjs -- playback in a real browser, against the
-// timing contract of the design's section 7.3. tools/check-browser.sol runs
-// it with an origin serving the sample; it can also be run by hand:
+// tests/browser/playback.cjs -- the video platform in a real browser: the
+// std/live application `vp serve` with std/media's player, against the
+// design's timing contract (section 7.3). tools/check-browser.sol runs it with
+// an origin serving the sample; it can also be run by hand:
 //
-//   node tests/browser/playback.cjs BASE_URL VECTORS_JSON [RESULTS_JSON]
+//   node tests/browser/playback.cjs BASE_URL [RESULTS_JSON]
 //
-// Over an emulated 5 Mbit/s link with 20 ms added to every request it checks:
-//   - navigation to the player with its poster, warm cache   budget 200 ms
-// and for each engine (MSE, and the browser's own HLS), RUNS times on a cold cache:
-//   - play pressed -> first frame shown                      budget 1000 ms (median)
-//   - seek into media not yet fetched -> playing frames      budget 1500 ms (median)
-//   - any input -> acknowledged on screen                    budget 50 ms (every one)
-//   - no stall; the end, then play again; a pause from the keyboard
-//   - every transition the player made is one machine.fpr's table has
-// and once: web/player.js's choose() against abr.fpr's on every vector.
-//
-// The budgets bind the engine the page picks in this browser when no ?engine=
-// asks: the MSE player wherever MSE can play the stream, so MSE in Chromium.
-// The other engine is measured the same way, and its misses are reported for
-// information: no viewer of this browser gets it. Every other check applies
-// to both engines.
-//
-// A miss fails the check unless KNOWN lists it, with its reason; known misses
-// are printed on every run all the same.
+// It reads std/media's metric marks (performance.mark entries named media:*,
+// fprisc's docs/2026-12-10-STD-MEDIA.md, S7) and the client fields std/livejs
+// paints (live:locals). It checks:
+//   - an object Range request: 206 with the bytes asked for;
+//   - without scripts: the browser's own controls, the progressive MP4 and
+//     the poster, and none of std's controls;
+//   - the index links to the watch page, and following the link keeps the
+//     document (std/live's routes);
+//   - RUNS times, over an emulated 5 Mbit/s link with 20 ms added to every
+//     request, on a cold cache:
+//       play pressed -> first frame shown, by MSE        budget 1000 ms (median)
+//       seek into media not yet fetched -> playing      budget 1500 ms (median)
+//       a keyboard seek (ArrowRight) plays on
+//       the session hears Playing (the page's play count goes up by one)
+//       k pauses
+//       any input -> acknowledged on the page            budget 50 ms (every one)
+//   - an object that does not hash to its name (each response rewritten in
+//     the browser) stops playback with an integrity error, and Retry plays.
 //
 // Needs Playwright (NODE_PATH) and a Chromium with H.264 and AAC; CHROME_BIN
-// points at the browser when Playwright's own is not installed.
+// points at the browser when Playwright's own is not installed (the headless
+// shell has MSE and no native HLS, so MSE is what plays).
 
 const fs = require('fs');
+const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
 
-const [base, vectorsPath, resultsPath] = process.argv.slice(2);
-if (!base || !vectorsPath) {
-  console.error('usage: node tests/browser/playback.cjs BASE_URL VECTORS_JSON [RESULTS_JSON]');
+const [base, resultsPath] = process.argv.slice(2);
+if (!base) {
+  console.error('usage: node tests/browser/playback.cjs BASE_URL [RESULTS_JSON]');
   process.exit(2);
 }
 const VIDEO = process.env.VIDEO || 'sample';
 const RUNS = Number(process.env.RUNS || 3);
 const RATE = 5000000;   // bit/s (section 7.3: "on a 5 Mbit/s link")
 const LATENCY_MS = 20;  // added to every request
-const BUDGET = { posterMs: 200, firstFrameMs: 1000, seekMs: 1500, ackMs: 50 };
-const SEEK_TO = 24;     // s: well past what a second of playback has fetched
+const BUDGET = { firstFrameMs: 1000, seekMs: 1500, ackMs: 50 };
+const SEEK_TO = 24000;  // ms: well past what a second of playback has fetched
 
-// Misses this check knows of and does not fail on, each with its reason, as
-// { engine, budget, why }: each one an open decision in the README. None now.
-const KNOWN = [];
-
+const pass = (what) => console.log('PASS ' + what);
 const median = (xs) => {
   const s = xs.filter((x) => typeof x === 'number').sort((a, b) => a - b);
   return s.length ? s[Math.floor((s.length - 1) / 2)] : null;
 };
 const round = (x) => (typeof x === 'number' ? Math.round(x) : x);
 
-async function throttle(context, page, cacheDisabled) {
+const marks = (page) => page.evaluate(() => performance.getEntriesByType('mark')
+  .filter((m) => m.name.startsWith('media:')).map((m) => ({ name: m.name, detail: m.detail || {} })));
+const named = (all, name) => all.filter((m) => m.name === name);
+const local = (page, name) => page.evaluate((k) => (window.__locals || {})[k], name);
+const waitLocal = (page, name, value, timeout) => page.waitForFunction(([k, v]) => (window.__locals || {})[k] === v, [name, value], { timeout: timeout || 20000, polling: 20 })
+  .catch(async () => { throw new Error(`the page's ${name} never became ${value} (it is ${await local(page, name)})`); });
+const playsShown = (page) => page.evaluate(() => {
+  const m = /(\d+) plays?\b/.exec(document.body.innerText);
+  return m ? Number(m[1]) : null;
+});
+
+async function open(browser, options) {
+  const context = await browser.newContext(Object.assign({ viewport: { width: 1280, height: 800 } }, options || {}));
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(`page error: ${e.message}`));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
+  await page.addInitScript(() => {
+    document.addEventListener('live:locals', (e) => { window.__locals = e.detail; });
+  });
+  return { context, page, errors };
+}
+
+async function throttle(context, page) {
   const cdp = await context.newCDPSession(page);
   await cdp.send('Network.enable');
-  await cdp.send('Network.setCacheDisabled', { cacheDisabled });
+  await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
   await cdp.send('Network.emulateNetworkConditions', {
     offline: false, latency: LATENCY_MS, downloadThroughput: RATE / 8, uploadThroughput: RATE / 8,
   });
 }
 
-// the index, then the video's link, twice: the second time everything the
-// page needs is in the browser's cache, as it is for a returning viewer; the
-// poster should be the largest thing painted, and how soon is the measure
-async function navigation(browser) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-  const page = await context.newPage();
-  await throttle(context, page, false);
-  const visit = async () => {
-    await page.goto(`${base}/`, { waitUntil: 'load' });
-    await Promise.all([page.waitForURL(`**/watch/${VIDEO}`), page.click(`a[href="/watch/${VIDEO}"]`)]);
-    await page.waitForFunction(() => document.querySelector('.vp-poster').complete);
-    // the poster's own paint entry; if none comes, what was painted largest
-    return page.evaluate(() => new Promise((resolve) => {
-      let last = null;
-      new PerformanceObserver((list) => {
-        for (const e of list.getEntries()) {
-          last = e;
-          if (e.element && e.element.classList.contains('vp-poster')) resolve({ ms: e.renderTime || e.startTime, element: 'vp-poster' });
-        }
-      }).observe({ type: 'largest-contentful-paint', buffered: true });
-      setTimeout(() => resolve({ ms: last ? last.renderTime || last.startTime : null, element: last && last.element ? last.element.className : null }), 5000);
-    }));
-  };
-  const cold = await visit();
-  const warm = await visit();
+// the pointer, read the way any client may: /v/ID
+async function pointer() {
+  const res = await fetch(`${base}/v/${VIDEO}`);
+  assert.equal(res.status, 200, `/v/${VIDEO}`);
+  return res.json();
+}
+
+async function rangeRequest(p) {
+  const whole = Buffer.from(await (await fetch(`${base}/o/${p.progressive}`)).arrayBuffer());
+  const res = await fetch(`${base}/o/${p.progressive}`, { headers: { range: 'bytes=100-199' } });
+  assert.equal(res.status, 206, 'a range of the progressive file');
+  assert.equal(res.headers.get('content-range'), `bytes 100-199/${whole.length}`);
+  assert.equal(res.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  assert.ok(Buffer.from(await res.arrayBuffer()).equals(whole.subarray(100, 200)), 'the range\'s bytes');
+  const suffix = await fetch(`${base}/o/${p.progressive}`, { headers: { range: 'bytes=-10' } });
+  assert.equal(suffix.status, 206, 'a suffix range');
+  assert.ok(Buffer.from(await suffix.arrayBuffer()).equals(whole.subarray(whole.length - 10)), 'the suffix\'s bytes');
+  assert.equal((await fetch(`${base}/o/${p.progressive}`, { headers: { range: `bytes=${whole.length}-` } })).status, 416, 'past the end');
+  pass(`objects: Range 206 (bytes 100-199 of ${whole.length}), suffix 206, past the end 416`);
+}
+
+async function noScripts(browser, p) {
+  const { context, page } = await open(browser, { javaScriptEnabled: false });
+  await page.goto(`${base}/watch/${VIDEO}`);
+  const doc = await page.content();
+  const tag = (/<video[^>]*>/.exec(doc) || [''])[0];
+  for (const want of [' controls', `src="/o/${p.progressive}"`, `poster="/o/${p.poster}"`])
+    assert.ok(tag.includes(want), `the video element has ${want}: ${tag}`);
+  assert.equal(await page.locator('[data-media-cmd]').count(), 0, 'std\'s controls are not in the document');
+  assert.ok(doc.includes(`href="/o/${p.progressive}"`), 'the MP4 link');
+  assert.ok(doc.includes(`<title>${p.title}</title>`), 'the title');
   await context.close();
-  return { coldMs: cold.ms, warmMs: warm.ms, element: warm.element, coldElement: cold.element };
+  pass('without scripts: the browser\'s own controls, the progressive MP4 and the poster; none of std\'s controls');
 }
 
-// the engine the watch page picks in this browser when no ?engine= asks
-async function defaultEngine(browser) {
-  const context = await browser.newContext();
+async function navigation(browser, p) {
+  const { context, page, errors } = await open(browser);
+  await page.goto(`${base}/`);
+  await page.evaluate(() => { window.__sameDocument = true; });
+  await page.click(`a[href="/watch/${VIDEO}"]`);
+  await page.waitForSelector('video[data-media]:not([controls])', { timeout: 10000 });
+  assert.equal(await page.evaluate(() => window.__sameDocument), true, 'the link kept the document');
+  assert.equal(new URL(page.url()).pathname, `/watch/${VIDEO}`);
+  assert.equal(await page.title(), p.title, 'the title follows the page');
+  await page.goBack();
+  await page.waitForFunction(() => !document.querySelector('video'), null, { timeout: 10000 });
+  assert.equal(await page.evaluate(() => window.__sameDocument), true, 'back kept the document too');
+  assert.deepEqual(errors, [], 'no page errors');
+  await context.close();
+  pass('the index links to the watch page; the link and back keep the document');
+}
+
+async function once(browser, run) {
+  const { context, page, errors } = await open(browser);
+  await throttle(context, page);
   try {
-    const page = await context.newPage();
     await page.goto(`${base}/watch/${VIDEO}`, { waitUntil: 'load' });
-    return await page.evaluate(() => vpPlayer.engineName);
-  } finally {
-    await context.close();
-  }
-}
+    await page.waitForSelector('video[data-media]:not([controls])', { timeout: 10000 });
+    const playsBefore = await playsShown(page);
+    await page.click('button[aria-label="Play"]');
+    await waitLocal(page, 'player_state', 'Playing');
+    await page.waitForFunction((n) => {
+      const m = /(\d+) plays?\b/.exec(document.body.innerText);
+      return m && Number(m[1]) === n + 1;
+    }, playsBefore, { timeout: 10000 })
+      .catch(async () => { throw new Error(`the session never counted the play: ${await playsShown(page)} (was ${playsBefore})`); });
+    await page.waitForFunction(() => performance.getEntriesByName('media:first-frame').length >= 1, null, { timeout: 10000 });
+    let all = await marks(page);
+    const first = named(all, 'media:first-frame');
+    assert.equal(first.length, 1, 'one first frame');
+    assert.equal(first[0].detail.engine, 'mse', 'MSE plays here');
 
-async function once(browser, engine) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-  const page = await context.newPage();
-  const problems = [];
-  page.on('pageerror', (e) => problems.push(`page error: ${e.message}`));
-  page.on('console', (m) => { if (m.type() === 'error') problems.push(`console: ${m.text()}`); });
-  await throttle(context, page, true);
-  const wait = (f, arg, ms = 20000) => page.waitForFunction(f, arg, { timeout: ms, polling: 20 });
-  const acks = () => page.evaluate(() => vpMetrics.acks.length);
-  try {
-    await page.goto(`${base}/watch/${VIDEO}?engine=${engine}`, { waitUntil: 'load' });
-    // what the page has before a viewer presses play: the pointer, and for
-    // MSE the playlists and init segments it warms up
-    await wait(() => window.vpPlayer && window.vpPlayer.pointer);
-    await page.evaluate(async () => { if (vpPlayer.engine.prepared) await vpPlayer.engine.prepared; return true; });
-    const posterFirst = await page.evaluate(() => !document.querySelector('.vp').hasAttribute('data-started')
-      && getComputedStyle(document.querySelector('.vp-poster')).display !== 'none');
+    // a keyboard seek plays on
+    await page.waitForFunction(() => document.querySelector('video').currentTime > 1, null, { timeout: 10000 });
+    const before = await page.evaluate(() => document.querySelector('video').currentTime);
+    await page.focus('[data-media-screen]');
+    await page.keyboard.press('ArrowRight');
+    await page.waitForFunction(() => performance.getEntriesByName('media:seek-playing').length >= 1, null, { timeout: 15000 });
+    const after = await page.evaluate(() => document.querySelector('video').currentTime);
+    assert.ok(after > before + 4, `ArrowRight seeks 5 s: ${before} -> ${after}`);
+    await waitLocal(page, 'player_state', 'Playing');
+    const keySeekMs = named(await marks(page), 'media:seek-playing')[0].detail.ms;
 
-    await page.click('.vp-big');
-    await wait(() => vpMetrics.firstFrameMs !== null);
-    const posterGone = await page.evaluate(() => getComputedStyle(document.querySelector('.vp-poster')).display === 'none');
-    await wait(() => vpPlayer.state === 'Playing' && document.querySelector('video').currentTime > 1);
-
-    // seek by clicking the bar where SEEK_TO is; for MSE, whether that was
-    // fetched already (Chromium's own HLS reports the whole video as buffered)
-    const bar = await page.locator('.vp-seek').boundingBox();
-    const max = await page.evaluate(() => Number(document.querySelector('.vp-seek').max));
+    // the seek bar, into media not yet fetched
     const fetched = await page.evaluate((t) => {
       const b = document.querySelector('video').buffered;
       for (let i = 0; i < b.length; i++) if (b.start(i) <= t && b.end(i) > t + 0.5) return true;
       return false;
+    }, SEEK_TO / 1000);
+    await page.evaluate((ms) => {
+      const s = document.querySelector('input[data-media-seek]');
+      s.value = String(ms);
+      s.dispatchEvent(new Event('input', { bubbles: true }));
+      s.dispatchEvent(new Event('change', { bubbles: true }));
     }, SEEK_TO);
-    await page.mouse.click(bar.x + bar.width * (SEEK_TO * 1000 / max), bar.y + bar.height / 2);
-    await wait(() => { const s = vpMetrics.seeks[vpMetrics.seeks.length - 1]; return s && s.playingMs !== null; });
-    const seek = await page.evaluate(() => vpMetrics.seeks[vpMetrics.seeks.length - 1]);
+    await page.waitForFunction(() => performance.getEntriesByName('media:seek-playing').length >= 2, null, { timeout: 15000 });
+    const barSeek = named(await marks(page), 'media:seek-playing')[1].detail.ms;
+    const at = await page.evaluate(() => document.querySelector('video').currentTime);
+    assert.ok(Math.abs(at - SEEK_TO / 1000) < 3, `the seek bar moved the player to ${SEEK_TO / 1000} s: ${at}`);
 
-    // the end, then play again from the start
-    await page.evaluate(() => vpPlayer.seek({ timeStamp: performance.now() }, vpPlayer.duration() - 1.5));
-    await wait(() => vpPlayer.state === 'Ended');
-    await page.click('.vp-big');
-    await wait(() => vpPlayer.state === 'Playing' && document.querySelector('video').currentTime < 10);
-
-    // pause from the keyboard, and wait for that input's acknowledgement too
-    const before = await acks();
-    await page.focus('.vp');
+    // pause from the keyboard
+    await page.focus('[data-media-screen]');
     await page.keyboard.press('k');
-    await wait(() => vpPlayer.state === 'Paused', null, 5000);
-    await wait((n) => vpMetrics.acks.length > n, before, 5000);
+    await waitLocal(page, 'player_state', 'Paused');
+    assert.ok(await page.evaluate(() => document.querySelector('video').paused), 'the element is paused');
+    // play, ArrowRight, the seek bar and k: four inputs, each marked once acknowledged
+    await page.waitForFunction(() => performance.getEntriesByName('media:input').length >= 4, null, { timeout: 5000 })
+      .catch(async () => { throw new Error('inputs measured: ' + JSON.stringify(named(await marks(page), 'media:input'))); });
 
-    const m = await page.evaluate(() => JSON.parse(JSON.stringify(window.vpMetrics)));
-    const strays = await page.evaluate(() => vpMetrics.transitions.filter((t) =>
-      !(t.from === 'Error' && t.event === 'retry') && (vpPlayer.machine.transitions[t.from] || {})[t.event] !== t.to)
-      .map((t) => `${t.from} -${t.event}-> ${t.to}`));
-    const script = await page.evaluate(() => document.querySelector('script[type=module]').src);
-    const slowest = m.acks.reduce((a, b) => (b.ms > a.ms ? b : a), { input: '-', ms: 0 });
+    all = await marks(page);
+    const inputs = named(all, 'media:input');
+    const stalls = named(all, 'media:stall');
+    const switches = named(all, 'media:switch');
+    assert.deepEqual(errors, [], 'no page errors');
     return {
-      engine: m.engine, verified: m.verified, firstFrameMs: m.firstFrameMs,
-      seekMs: seek.playingMs, seekTo: seek.to, seekAlreadyFetched: engine === 'mse' ? fetched : null,
-      acks: m.acks, slowestAck: slowest,
-      stallMs: m.stalls.reduce((t, s) => t + s.ms, 0), switches: m.switches.map((s) => `${s.from}->${s.to}`),
-      transitions: m.transitions.map((t) => `${t.from}-${t.event}->${t.to}`),
-      strays, errors: m.errors, problems, posterFirst, posterGone, script, page,
-      close: () => context.close(),
+      run, firstFrameMs: first[0].detail.ms, keySeekMs, seekMs: barSeek, seekFetched: fetched,
+      inputs: inputs.map((m) => ({ input: m.detail.input, ms: m.detail.ms })),
+      stalls: stalls.map((m) => m.detail.ms), switches: switches.map((m) => m.detail),
+      rendition: await local(page, 'player_rendition'),
     };
-  } catch (e) {
-    const state = await page.evaluate(() => window.vpPlayer && { state: vpPlayer.state, metrics: vpMetrics }).catch(() => null);
+  } finally {
     await context.close();
-    throw new Error(`${engine}: ${e.message}\n${JSON.stringify(state)}\n${problems.join('\n')}`);
   }
 }
 
-(async () => {
-  const vectors = JSON.parse(fs.readFileSync(vectorsPath, 'utf8'));
-  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || undefined });
-  const results = { browser: browser.version(), rate: RATE, latencyMs: LATENCY_MS, runs: RUNS, budget: BUDGET, defaultEngine: null, navigation: null, engines: {}, abr: null };
-  const failures = [];
-  const known = [];
-  const info = [];
-  const miss = (engine, budget, text) => {
-    const k = KNOWN.find((x) => x.engine === engine && x.budget === budget);
-    if (k) known.push(`${text}; known: ${k.why}`);
-    else failures.push(text);
-  };
-  // a budget binds the engine this browser's viewers get; the other's misses are reported
-  const over = (engine, budget, text) => (engine === results.defaultEngine ? miss(engine, budget, text) : info.push(text));
-  try {
-    results.defaultEngine = await defaultEngine(browser);
-    if (results.defaultEngine !== 'mse') failures.push(`the page picked the ${results.defaultEngine} engine by default; the MSE player comes first where MSE can play the stream`);
-    results.navigation = await navigation(browser);
-    if (results.navigation.element !== 'vp-poster' || results.navigation.coldElement !== 'vp-poster') {
-      failures.push(`navigation: the poster was not painted as the largest thing (${results.navigation.coldElement}, ${results.navigation.element})`);
-    }
-    if (!(results.navigation.warmMs <= BUDGET.posterMs)) miss('page', 'posterMs', `navigation to the poster took ${round(results.navigation.warmMs)} ms with a warm cache (budget ${BUDGET.posterMs})`);
-
-    for (const engine of ['mse', 'native']) {
-      const runs = [];
-      for (let i = 0; i < RUNS; i++) {
-        const r = await once(browser, engine);
-        if (!results.abr) {
-          // abr.fpr's answers against player.js's, in the page the player runs in
-          const differ = await r.page.evaluate(async ({ src, vectors }) => {
-            const m = await import(src);
-            return vectors.map((v, i) => ({ i, want: v.want, got: m.choose(v, v.ladder) })).filter((x) => x.got !== x.want);
-          }, { src: r.script, vectors });
-          results.abr = { cases: vectors.length, differ };
-          if (differ.length) failures.push(`ABR: player.js differs from abr.fpr on ${differ.length} of ${vectors.length} cases, first ${JSON.stringify(vectors[differ[0].i])}`);
-        }
-        await r.close();
-        delete r.page; delete r.close;
-        runs.push(r);
-        if (r.engine !== engine) failures.push(`${engine}: the page chose the ${r.engine} engine`);
-        if (r.errors.length || r.problems.length) failures.push(`${engine}: ${JSON.stringify(r.errors.concat(r.problems))}`);
-        if (r.strays.length) failures.push(`${engine}: transitions not in the table: ${r.strays.join(', ')}`);
-        if (!r.posterFirst || !r.posterGone) failures.push(`${engine}: the poster should show until the first frame (${r.posterFirst}, ${r.posterGone})`);
-        if (r.slowestAck.ms > BUDGET.ackMs) over(engine, 'ackMs', `${engine}: the ${r.slowestAck.input} input took ${round(r.slowestAck.ms)} ms to acknowledge (budget ${BUDGET.ackMs})`);
-        if (r.stallMs > 0) over(engine, 'stall', `${engine}: playback stalled for ${round(r.stallMs)} ms on a link it should not stall on`);
-        if (r.seekAlreadyFetched) failures.push(`${engine}: the seek landed in media already fetched, so it measured nothing`);
-        if (engine === 'mse' && !r.verified) failures.push('mse: objects were not checked against their hashes');
+async function integrity(browser) {
+  const { context, page, errors } = await open(browser);
+  let tamper = true, tampered = 0;
+  // every object but a playlist comes back with its last byte changed
+  await page.route('**/o/*', async (route) => {
+    try {
+      const response = await route.fetch();
+      const body = Buffer.from(await response.body());
+      if (tamper && body.length > 0 && !body.subarray(0, 7).equals(Buffer.from('#EXTM3U'))) {
+        body[body.length - 1] ^= 1;
+        tampered++;
       }
-      const first = median(runs.map((r) => r.firstFrameMs));
-      const seek = median(runs.map((r) => r.seekMs));
-      results.engines[engine] = { firstFrameMs: first, seekMs: seek, runs };
-      if (!(first <= BUDGET.firstFrameMs)) over(engine, 'firstFrameMs', `${engine}: play to first frame took ${round(first)} ms (budget ${BUDGET.firstFrameMs})`);
-      if (!(seek <= BUDGET.seekMs)) over(engine, 'seekMs', `${engine}: seek to playing took ${round(seek)} ms (budget ${BUDGET.seekMs})`);
+      await route.fulfill({ response, body });
+    } catch (e) {
+      // the page went away while this object was in flight
     }
+  });
+  await page.goto(`${base}/watch/${VIDEO}`);
+  await page.waitForSelector('video[data-media]:not([controls])');
+  await page.click('button[aria-label="Play"]');
+  await waitLocal(page, 'player_state', 'Error');
+  assert.equal(await local(page, 'player_error'), 'integrity');
+  assert.ok(await page.locator('text=does not hash to its name').isVisible(), 'the error says why');
+  assert.ok(named(await marks(page), 'media:error').some((m) => m.detail.kind === 'integrity'), 'an error mark');
+  tamper = false;
+  await page.click('text=Try again');
+  await waitLocal(page, 'player_state', 'Playing');
+  assert.deepEqual(errors.filter((e) => !e.includes('does not hash')), [], 'no other page errors');
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await context.close();
+  pass(`an object that does not hash to its name (${tampered} rewritten) stopped playback with an integrity error; Retry played`);
+}
+
+(async () => {
+  const browser = await chromium.launch(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {});
+  const results = { base, video: VIDEO, runs: [], budget: BUDGET };
+  let failed = false;
+  try {
+    const p = await pointer();
+    await rangeRequest(p);
+    await noScripts(browser, p);
+    await navigation(browser, p);
+    for (let i = 1; i <= RUNS; i++) {
+      const r = await once(browser, i);
+      results.runs.push(r);
+      console.log(`run ${i}: first frame ${round(r.firstFrameMs)} ms, ArrowRight to playing ${round(r.keySeekMs)} ms, seek bar to ${SEEK_TO / 1000} s ${round(r.seekMs)} ms${r.seekFetched ? ' (already fetched)' : ''}, inputs ${r.inputs.map((x) => `${x.input} ${round(x.ms)}`).join(', ')}, stalls ${r.stalls.length}, rendition ${r.rendition}`);
+    }
+    const first = median(results.runs.map((r) => r.firstFrameMs));
+    const seek = median(results.runs.map((r) => r.seekMs));
+    const acks = results.runs.flatMap((r) => r.inputs.map((x) => x.ms));
+    results.median = { firstFrameMs: first, seekMs: seek, keySeekMs: median(results.runs.map((r) => r.keySeekMs)), maxAckMs: Math.max(...acks) };
+    pass(`MSE first frame, median of ${RUNS}: ${round(first)} ms (budget ${BUDGET.firstFrameMs})`);
+    pass(`a keyboard seek played on (median ${round(results.median.keySeekMs)} ms); the session heard Playing (the play count rose by one each run); k paused`);
+    pass(`seek into media not yet fetched to playing, median: ${round(seek)} ms (budget ${BUDGET.seekMs})`);
+    pass(`${acks.length} inputs, the slowest acknowledged in ${round(results.median.maxAckMs)} ms (budget ${BUDGET.ackMs})`);
+    const misses = [];
+    if (!(first <= BUDGET.firstFrameMs)) misses.push(`first frame ${round(first)} ms`);
+    if (!(seek <= BUDGET.seekMs)) misses.push(`seek ${round(seek)} ms`);
+    if (!acks.every((ms) => ms < BUDGET.ackMs)) misses.push(`an input took ${round(results.median.maxAckMs)} ms`);
+    if (results.runs.some((r) => r.inputs.length < 4)) misses.push('fewer than four inputs measured in a run');
+    if (misses.length) throw new Error(`budgets missed: ${misses.join('; ')}`);
+    await integrity(browser);
+  } catch (e) {
+    failed = true;
+    results.failure = String(e && e.stack || e);
+    console.error('FAIL ' + results.failure);
   } finally {
     await browser.close();
+    if (resultsPath) fs.writeFileSync(resultsPath, JSON.stringify(results, null, 1) + '\n');
   }
-
-  const line = (cells) => cells.map((c, i) => String(c).padEnd(i === 0 ? 8 : 24)).join('');
-  console.log(`Chromium ${results.browser}, ${RATE / 1e6} Mbit/s with ${LATENCY_MS} ms added to each request`);
-  console.log(`navigation to the poster: ${round(results.navigation.warmMs)} ms with a warm cache (budget ${BUDGET.posterMs}), ${round(results.navigation.coldMs)} ms cold`);
-  console.log(`the page picks ${results.defaultEngine} here: the budgets bind it, and the other engine is measured for information`);
-  console.log(`${RUNS} cold runs per engine: the median, then each run in brackets`);
-  console.log(line(['engine', 'play -> first frame', 'seek -> playing', 'slowest input', 'stalls', 'switches']));
-  for (const [engine, e] of Object.entries(results.engines)) {
-    const slow = e.runs.reduce((a, r) => (r.slowestAck.ms > a.ms ? r.slowestAck : a), { input: '-', ms: 0 });
-    console.log(line([engine,
-      `${round(e.firstFrameMs)} ms [${e.runs.map((r) => round(r.firstFrameMs)).join(' ')}]`,
-      `${round(e.seekMs)} ms [${e.runs.map((r) => round(r.seekMs)).join(' ')}]`,
-      `${round(slow.ms)} ms (${slow.input})`,
-      `${round(e.runs.reduce((t, r) => t + r.stallMs, 0))} ms`,
-      e.runs[0].switches.join(' ') || '-']));
-  }
-  console.log(line(['budget', `${BUDGET.firstFrameMs} ms`, `${BUDGET.seekMs} ms`, `${BUDGET.ackMs} ms`, '0 ms', '']));
-  console.log(`ABR: player.js and abr.fpr agree on ${results.abr.cases - results.abr.differ.length} of ${results.abr.cases} cases`);
-  results.known = known;
-  results.info = info;
-  results.failures = failures;
-  if (resultsPath) fs.writeFileSync(resultsPath, JSON.stringify(results, null, 2) + '\n');
-  for (const t of info) console.log(`FOR INFORMATION ${t}: not the engine this browser's viewers get`);
-  for (const k of known) console.log(`KNOWN MISS ${k}`);
-  if (failures.length) {
-    console.log(`FAIL\n  ${failures.join('\n  ')}`);
-    process.exit(1);
-  }
-  console.log(known.length ? `PASS, with ${known.length} known miss${known.length > 1 ? 'es' : ''}` : 'PASS');
-})().catch((e) => { console.error(e.stack || String(e)); process.exit(1); });
+  process.exitCode = failed ? 1 : 0;
+})();

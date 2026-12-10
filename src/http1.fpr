@@ -7,9 +7,9 @@
 #     | Err (status, why) -> ... answer `status` and close
 #
 # The rules are RFC 9110 (semantics) and RFC 9112 (the message syntax); the
-# section numbers below are theirs. std/http's server reads one request per
-# connection and holds every body whole (README.md, gaps), so the origin has
-# its own connection loop (serve.fpr) built on these.
+# section numbers below are theirs. std/live owns the connections now and
+# hands the route handlers (serve.fpr) each request unread; they parse its
+# head here, because std/http's request has no version and checks no Host.
 
 S = use "std/string".
 L = use "std/list".

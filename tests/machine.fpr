@@ -1,69 +1,50 @@
-# The player's state machine (design section 7.1): every state reachable,
-# every state but Error able to fail, retry back to the right loading state,
-# no pair defined twice, and the JSON the page embeds saying the same as `next`.
+profile extbase.
+# The player's state machine (design section 7.1), as std/media's engine runs
+# it: a table std/media finds nothing wrong with (Media.problems: the initial
+# state plays, Retry reopens the media, nothing leaves Error but Retry, every
+# event is one the engine sends, no pair defined twice), every state
+# reachable, and the spinner and toggle lists naming real states.
 Machine = use "../src/machine".
+Media = use "std/media".
 Test = use "std/test".
-J = use "std/jsondoc".
 L = use "std/list".
 O = use "std/option".
 
-# the states reachable from Idle, by repeated steps over the table
+m = Machine.table.
+moves = m.moves.
+
+# the state after an event, or the same state when the pair is not in the table
+next : String -> String -> String .
+next state event = case L.find (fn t -> case t of (a, e, _) -> a == state and e == event) moves of
+    O.Some (_, _, b) -> b
+  | O.None -> state.
+
+states : List String .
+states = L.unique (L.concatMap (fn t -> case t of (a, _, b) -> [a, b]) moves).
+
+# the states reachable from the initial one, by repeated steps over the table
 reachable : List String .
 reachable =
-  final = Sys.loop ["Idle"] (fn seen ->
-    more = L.filter (fn s -> not (L.member s seen))
-      (L.concatMap (fn s -> L.map (fn e -> Machine.next s s e) Machine.events) seen);
-    if more == Nil then (False, seen) else (True, L.append seen (dedupe more)));
-  final.
+  first = m.initial;
+  Sys.loop [first] (fn seen ->
+    more = L.unique (L.filter (fn s -> not (L.member s seen))
+      (L.concatMap (fn s -> L.map (fn e -> next s e) Media.events) seen));
+    if more == Nil then (False, seen) else (True, L.append seen more)).
 
-dedupe : List String -> List String .
-dedupe xs = L.fold (fn acc x -> if L.member x acc then acc else L.append acc [x]) Nil xs.
-
-# a run of events from Idle
-walk : List String -> String .
-walk es = L.fold (fn s e -> Machine.next s s e) "Idle" es.
-
-pairs = L.map (fn t -> case t of (a, e, _) -> "{a} {e}") Machine.transitions.
-
-# what the embedded JSON says the state after (state, event) is; the state
-# itself when it says nothing, as the player does
-fromJson : J.Json -> String -> String -> String .
-fromJson doc s e = case J.get "transitions" doc of
-    Ok t -> (case J.get s t of
-        Ok row -> (case J.get e row of Ok (J.JStr b) -> b | _ -> s)
-      | Err _ -> s)
-  | Err _ -> s.
-
-main =
-  doc = case J.parse Machine.json of Ok d -> d | Err why -> error why;
-  # every (state, event) pair but retry, which needs the state an Error came from
-  agree = L.all (fn s -> L.all (fn e -> e == "retry" or fromJson doc s e == Machine.next s s e) Machine.events) Machine.states;
-  Test.run [
-    Test.equal "every state is reachable from Idle" (L.length Machine.states) (L.length reachable),
-    Test.that "every state but Error can fail" (L.all (fn s -> s == "Error" or Machine.next s s "fail" == "Error") Machine.states),
-    Test.equal "retry after failing to load the pointer" "LoadingPointer" (Machine.next "LoadingPointer" "Error" "retry"),
-    Test.equal "retry after failing before anything loaded" "LoadingPointer" (Machine.next "Idle" "Error" "retry"),
-    Test.equal "retry after failing to load the manifest" "LoadingManifest" (Machine.next "LoadingManifest" "Error" "retry"),
-    Test.equal "retry after failing while playing" "Buffering" (Machine.next "Playing" "Error" "retry"),
-    Test.equal "retry after failing in a seek" "Buffering" (Machine.next "Seeking" "Error" "retry"),
-    Test.equal "Error leaves only by retry" "Error" (Machine.next "Playing" "Error" "play"),
-    Test.equal "a pair not in the table changes nothing" "Idle" (walk ["pause", "seeked", "end"]),
-    Test.equal "the way to playing" "Playing" (walk ["play", "pointerOk", "manifestOk", "playing"]),
-    Test.equal "pause and play" "Playing" (walk ["play", "pointerOk", "manifestOk", "playing", "pause", "play"]),
-    Test.equal "a stall and its end" "Playing" (walk ["play", "pointerOk", "manifestOk", "playing", "waiting", "playing"]),
-    Test.equal "a stall is Stalled" "Stalled" (walk ["play", "pointerOk", "manifestOk", "playing", "waiting"]),
-    Test.equal "a seek buffers again" "Buffering" (walk ["play", "pointerOk", "manifestOk", "playing", "seek", "seeked"]),
-    Test.equal "a seek while paused stays paused" "Paused"
-      (walk ["play", "pointerOk", "manifestOk", "playing", "pause", "seek", "seeked", "pausedReady"]),
-    Test.equal "two seeks before the first lands" "Seeking" (walk ["play", "pointerOk", "manifestOk", "playing", "seek", "seek"]),
-    Test.equal "the end" "Ended" (walk ["play", "pointerOk", "manifestOk", "playing", "end"]),
-    Test.equal "play after the end seeks to the start" "Seeking" (walk ["play", "pointerOk", "manifestOk", "playing", "end", "play"]),
-    Test.equal "no (state, event) pair twice" (L.length pairs) (L.length (dedupe pairs)),
-    Test.that "the table names only declared states and events" (L.all (fn t -> case t of (a, e, b) ->
-      L.member a Machine.states and L.member e Machine.events and L.member b Machine.states) Machine.transitions),
-    Test.that "the embedded JSON says what next says" agree,
-    Test.equal "the JSON starts at Idle" (Ok (J.JStr "Idle")) (J.get "initial" doc),
-    Test.equal "the JSON's resume row" (Ok (J.JStr "LoadingManifest")) (case J.get "resume" doc of Ok r -> J.get "LoadingManifest" r | Err why -> Err why),
-    Test.equal "the spinner waits 300 ms (section 7.1)" (Ok (J.JNum 300)) (J.get "spinnerDelayMs" doc),
-    Test.that "no '</' in the JSON a script element carries" (strIndexOf "</" Machine.json < 0)
-  ].
+main = Test.run [
+  Test.equal "std/media finds nothing wrong with the table" Nil (Media.problems m),
+  Test.equal "the engine's configuration is sound with it" Nil (Media.engineProblems { Media.engine | machine = m }),
+  Test.equal "it starts Idle" "Idle" m.initial,
+  Test.equal "every state in a move is reachable from Idle" Nil (L.filter (fn s -> not (L.member s reachable)) states),
+  Test.equal "play from Idle loads the manifest" "LoadingManifest" (next "Idle" "play"),
+  Test.equal "then buffers, then plays" "Playing" (next (next "LoadingManifest" "manifestOk") "playing"),
+  Test.equal "a stall and its end" "Playing" (next (next "Playing" "waiting") "playing"),
+  Test.equal "a seek from Paused, once seeked, buffers" "Buffering" (next (next "Paused" "seek") "seeked"),
+  Test.equal "play after the end seeks to the start" "Seeking" (next "Ended" "play"),
+  Test.equal "a pair not in the table changes nothing" "Playing" (next "Playing" "manifestOk"),
+  Test.equal "Retry reopens the media" "LoadingManifest" m.retry,
+  Test.equal "nothing leaves Error by a move" Nil (L.filter (fn t -> case t of (a, _, _) -> a == m.error) moves),
+  Test.equal "the spinner waits in real states" Nil (L.filter (fn s -> not (L.member s states)) m.waiting),
+  Test.equal "a toggle pauses real states" Nil (L.filter (fn s -> not (L.member s states)) m.running),
+  Test.that "Paused and Ended are resting: a toggle plays from them" (not (L.member "Paused" m.running) and not (L.member "Ended" m.running)),
+  Test.equal "a spinner after 300 ms (section 7.1)" 300 m.spinnerDelayMs].

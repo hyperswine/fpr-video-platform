@@ -1,7 +1,9 @@
-# The header logic: the cache table of section 4.2, conditional requests
-# (RFC 9110 13), object and pointer responses, routes and media types.
+# The route handlers' header logic: the cache table of section 4.2,
+# conditional requests (RFC 9110 13), object and pointer responses, routes and
+# media types.
 Http1 = use "../src/http1".
 Origin = use "../src/origin".
+Catalogue = use "../src/catalogue".
 Test = use "std/test".
 D = use "std/digest".
 O = use "std/option".
@@ -30,7 +32,6 @@ ok = get Nil.
 main = Test.run [
   Test.equal "objects are immutable for a year" "public, max-age=31536000, immutable" (Origin.cacheControl Origin.Immutable),
   Test.equal "pointers are fresh for a minute, stale for ten" "public, max-age=60, stale-while-revalidate=600" (Origin.cacheControl Origin.VideoPointer),
-  Test.equal "entry HTML is fresh for a minute" "public, max-age=60" (Origin.cacheControl Origin.EntryHtml),
 
   Test.equal "an object is 200" 200 (statusOf ok),
   Test.equal "an object carries the immutable cache header" (O.Some "public, max-age=31536000, immutable") (hdr "cache-control" ok),
@@ -73,11 +74,6 @@ main = Test.run [
   Test.equal "a pointer is sent whole" (Origin.Held pointer) (bodyOf (ptr Nil)),
   Test.equal "a missing pointer is 404" 404 (statusOf (Origin.pointerResponse "GET" Nil O.None)),
 
-  Test.equal "an asset is immutable" (O.Some "public, max-age=31536000, immutable")
-    (hdr "cache-control" (Origin.assetResponse "GET" Nil "player-abc.js" [("player-abc.js", "text/javascript; charset=utf-8", "x", "abc")])),
-  Test.equal "an unknown asset is 404" 404 (statusOf (Origin.assetResponse "GET" Nil "player-zzz.js" [("player-abc.js", "text/javascript", "x", "abc")])),
-  Test.equal "entry HTML is cached for a minute" (O.Some "public, max-age=60") (hdr "cache-control" (Origin.pageResponse "GET" Nil "<!doctype html>")),
-
   Test.equal "HEAD keeps the length and drops the body" (O.Some "1000", Origin.Empty) (hdr "content-length" (Origin.forMethod "HEAD" ok), bodyOf (Origin.forMethod "HEAD" ok)),
   Test.equal "405 names the methods allowed" (O.Some "GET, HEAD, OPTIONS") (hdr "allow" (Origin.notAllowed (Origin.Object h))),
   Test.equal "preflight allows Range" (O.Some "Range, If-Range, If-None-Match, If-Match") (hdr "access-control-allow-headers" Origin.preflight),
@@ -87,11 +83,10 @@ main = Test.run [
   Test.equal "a query under /o/ is refused" Origin.QueryRefused (Origin.route "/o/{h}" "v=2"),
   Test.equal "/o/ takes one segment" Origin.NotFound (Origin.route "/o/{h}/x" ""),
   Test.equal "/v/<id> is a pointer" (Origin.Pointer "sample") (Origin.route "/v/sample" ""),
-  Test.equal "/watch/<id> is a page" (Origin.Watch "sample") (Origin.route "/watch/sample" ""),
-  Test.equal "/app/<name> is an asset" (Origin.Asset "player-abc.js") (Origin.route "/app/player-abc.js" ""),
-  Test.equal "/ is the index" Origin.Index (Origin.route "/" ""),
+  Test.equal "/health" Origin.Health (Origin.route "/health" ""),
+  Test.equal "/healthz is not /health" Origin.NotFound (Origin.route "/healthz" ""),
   Test.equal "anything else is not found" Origin.NotFound (Origin.route "/etc/passwd" ""),
-  Test.that "a video ID is letters, digits, - and _" (Origin.validId "Sample_video-01" and not (Origin.validId "../x") and not (Origin.validId "") and not (Origin.validId "a.json")),
+  Test.that "a video ID is letters, digits, - and _" (Catalogue.validId "Sample_video-01" and not (Catalogue.validId "../x") and not (Catalogue.validId "") and not (Catalogue.validId "a.json")),
 
   Test.equal "a playlist is m3u8" "application/vnd.apple.mpegurl" (Origin.sniff "#EXTM3U\n"),
   Test.equal "an init segment is mp4" "video/mp4" (Origin.sniff (strJoin "" [chr 0, chr 0, chr 0, chr 32, "ftypiso6"])),

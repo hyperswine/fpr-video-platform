@@ -1,11 +1,12 @@
-# origin.fpr -- what the origin answers, as pure functions: the routes, the
-# cache header table of the design's section 4.2, and the responses for
-# objects (ranges, conditional requests) and video pointers.
+# origin.fpr -- what the origin's route handlers answer, as pure functions:
+# their routes, the cache header table of the design's section 4.2, and the
+# responses for objects (ranges, conditional requests) and video pointers.
 #
-# serve.fpr gathers the facts a route needs (whether an object exists, its
-# size and first bytes, a pointer's text, the app's assets) and writes what
-# these functions decide, so tests/headers.fpr and tests/range.fpr check every header without a
-# socket or a file.
+# The pages are std/live's (app.fpr); /o/, /v/ and /health are route handlers
+# in front of them (serve.fpr). serve.fpr gathers the facts a route needs
+# (whether an object exists, its size and first bytes, a pointer's text) and
+# writes what these functions decide, so tests/headers.fpr and
+# tests/range.fpr check every header without a socket or a file.
 
 Http1 = use "http1".
 D = use "std/digest".
@@ -15,8 +16,7 @@ O = use "std/option".
 
 # ---- routes ------------------------------------------------------------------------
 
-Route = Type (Object String | Pointer String | Watch String | Index | Asset String
-  | Health | NotFound | QueryRefused).
+Route = Type (Object String | Pointer String | Health | NotFound | QueryRefused).
 
 # Under /o/ there are no query strings (section 4.2): one object, one URL, so
 # a cache never holds two copies of it. A query there is refused, not ignored.
@@ -24,21 +24,11 @@ route : String -> String -> Route .
 route path query =
   if S.startsWith "/o/" path then (if query != "" then QueryRefused else oneSegment Object (S.dropLeft 3 path))
   else if S.startsWith "/v/" path then oneSegment Pointer (S.dropLeft 3 path)
-  else if S.startsWith "/watch/" path then oneSegment Watch (S.dropLeft 7 path)
-  else if S.startsWith "/app/" path then oneSegment Asset (S.dropLeft 5 path)
-  else if path == "/" then Index
   else if path == "/health" then Health
   else NotFound.
 
 oneSegment : (String -> Route) -> String -> Route .
 oneSegment k rest = if rest == "" or strIndexOf "/" rest >= 0 then NotFound else k rest.
-
-# A video ID: letters, digits, '-' and '_'. It names the pointer's file, so
-# its length is bounded by the file system's name limit (255 bytes, less
-# ".json"), not by a choice made here.
-validId : String -> Bool .
-validId id = strlen id > 0 and strlen id <= 250 and
-  S.allChars (fn c -> (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95) id.
 
 # the methods each route answers
 allowed : Route -> List String .
@@ -49,13 +39,14 @@ allowed r = case r of
 
 # ---- the cache header table (section 4.2) ----------------------------------------------
 
-Class = Type (Immutable | VideoPointer | EntryHtml | Uncached).
+# (EntryHtml, a minute for the pages, went with milestone 1's static pages:
+# std/live draws each page for its session, decision D4)
+Class = Type (Immutable | VideoPointer | Uncached).
 
 cacheControl : Class -> String .
 cacheControl c = case c of
     Immutable -> "public, max-age=31536000, immutable"
   | VideoPointer -> "public, max-age=60, stale-while-revalidate=600"
-  | EntryHtml -> "public, max-age=60"
   | Uncached -> "no-store".
 
 # ---- responses ---------------------------------------------------------------------
@@ -170,29 +161,3 @@ pointerResponse method hs facts = case facts of
       | Http1.Proceed -> response 200
           (L.append base [("Content-Type", "application/json"), ("Content-Length", str (strlen json))])
           (Held json).
-
-# ---- the app shell -----------------------------------------------------------------
-# Entry HTML is cached for a minute; assets have their hash in their name and
-# never change (section 4.2). An asset is (name, media type, bytes, hash).
-
-pageResponse : String -> List (String, String) -> String -> { status : Int, headers : List (String, String), body : Body } .
-pageResponse method hs html =
-  etag = quoted (D.sha256 html);
-  base = [("Cache-Control", cacheControl EntryHtml), ("ETag", etag), ("X-Content-Type-Options", "nosniff")];
-  case Http1.preconditions method etag hs of
-    Http1.NotModified -> response 304 base Empty
-  | _ -> response 200
-      (L.append base [("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str (strlen html))])
-      (Held html).
-
-assetResponse : String -> List (String, String) -> String -> List (String, String, String, String) -> { status : Int, headers : List (String, String), body : Body } .
-assetResponse method hs name assets = case L.find (fn a -> case a of (n, _, _, _) -> n == name) assets of
-    O.None -> text 404 "no such asset\n"
-  | O.Some (_, mediaType, bytes, h) ->
-      etag = quoted h;
-      base = [("Cache-Control", cacheControl Immutable), ("ETag", etag), ("X-Content-Type-Options", "nosniff")];
-      case Http1.preconditions method etag hs of
-        Http1.NotModified -> response 304 base Empty
-      | _ -> response 200
-          (L.append base [("Content-Type", mediaType), ("Content-Length", str (strlen bytes))])
-          (Held bytes).

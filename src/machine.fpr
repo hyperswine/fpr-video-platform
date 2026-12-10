@@ -1,15 +1,16 @@
+profile extbase.
 # machine.fpr -- the player's state machine (design section 7.1), as data.
 #
-# One table in one place: the watch page embeds it as JSON (pages.fpr) and
-# the player (web/player.js) only looks transitions up in it, so what
-# tests/machine.fpr checks here is what the browser runs.
+# One table in one place: std/media's engine is configured with it
+# (`{ Media.engine | machine = Machine.table }`) and only looks transitions up
+# in it, so what tests/machine.fpr checks here is what the browser runs.
 #
-#   Idle -> LoadingPointer -> LoadingManifest -> Buffering -> Playing
+#   Idle -> LoadingManifest -> Buffering -> Playing
 #   Playing <-> Stalled
 #   Playing | Paused | Stalled -> Seeking -> Buffering
 #   Playing <-> Paused
 #   Playing -> Ended
-#   any -> Error(kind) -> (retry) -> previous loading state
+#   any -> Error -> (Retry) -> LoadingManifest, at the position it stopped
 #
 # Additions the section leaves implicit, each needed by a real event:
 #   Buffering -> Paused     the data is there and the user paused (or a seek
@@ -18,79 +19,43 @@
 #   Ended -> Seeking        play again from the start, or a seek after the end
 #   Seeking -> Seeking      a second seek before the first finished
 #
-# The events are named by what happened: `play` and `pause` and `seek` are the
-# user's; `pointerOk`, `manifestOk` and `fail` the loader's; `playing`
-# (frames advance), `pausedReady` (frames are there, the element is paused),
-# `waiting`, `seeked` and `end` the media element's. A pair that is not in the
-# table changes nothing. The error's kind is data for the message, not a state.
+# The events are std/media's, named by what happened: `play`, `pause` and
+# `seek` are the viewer's; `manifestOk` the loader's; `playing` (frames
+# advance), `pausedReady` (frames are there, the element is paused),
+# `waiting`, `seeked` and `end` the media element's. A failure always leads to
+# Error, and from there only Retry leads anywhere (std/media). A pair that is
+# not in the table changes nothing.
+#
+# Milestone 1 had a LoadingPointer state before LoadingManifest: the page
+# fetched the video's pointer itself. The pointer is read on the server now
+# and the page is drawn from it, so the first event is the manifest's.
 
-J = use "std/jsondoc".
-L = use "std/list".
-O = use "std/option".
+Media = use "std/media".
 
-states = ["Idle", "LoadingPointer", "LoadingManifest", "Buffering", "Playing",
-          "Paused", "Stalled", "Seeking", "Ended", "Error"].
-
-events = ["play", "pointerOk", "manifestOk", "playing", "pausedReady", "pause",
-          "waiting", "seek", "seeked", "end", "fail", "retry"].
-
-# (from, event, to); `fail` and `retry` are added below
-moves = [
-  ("Idle", "play", "LoadingPointer"),
-  ("LoadingPointer", "pointerOk", "LoadingManifest"),
-  ("LoadingManifest", "manifestOk", "Buffering"),
-  ("Buffering", "playing", "Playing"),
-  ("Buffering", "pausedReady", "Paused"),
-  ("Buffering", "pause", "Paused"),
-  ("Buffering", "seek", "Seeking"),
-  ("Playing", "pause", "Paused"),
-  ("Playing", "waiting", "Stalled"),
-  ("Playing", "seek", "Seeking"),
-  ("Playing", "end", "Ended"),
-  ("Paused", "play", "Playing"),
-  ("Paused", "seek", "Seeking"),
-  ("Stalled", "playing", "Playing"),
-  ("Stalled", "pause", "Paused"),
-  ("Stalled", "seek", "Seeking"),
-  ("Seeking", "seeked", "Buffering"),
-  ("Seeking", "seek", "Seeking"),
-  ("Ended", "play", "Seeking"),
-  ("Ended", "seek", "Seeking")].
-
-# the loading state a retry returns to after a failure in each state
-resume : String -> String .
-resume s = if s == "Idle" or s == "LoadingPointer" then "LoadingPointer"
-  else if s == "LoadingManifest" then "LoadingManifest"
-  else "Buffering".
-
-# every state but Error can fail
-transitions : List (String, String, String) .
-transitions = L.append moves (L.filterMap (fn s -> if s == "Error" then O.None else O.Some (s, "fail", "Error")) states).
-
-# the state after an event, or the same state when the pair is not in the table;
-# `from` is the state an Error was entered from (for retry)
-next : String -> String -> String -> String .
-next from state event =
-  if state == "Error" then (if event == "retry" then resume from else state)
-  else case L.find (fn t -> case t of (a, e, _) -> a == state and e == event) transitions of
-    O.Some (_, _, b) -> b
-  | O.None -> state.
-
-# a spinner appears only after this long in a waiting state (section 7.1)
-spinnerDelayMs = 300.
-
-# what the page embeds:
-#   { initial, states, events, transitions: { from: { event: to } },
-#     resume: { state: loading state }, spinnerDelayMs }
-document : J.Json .
-document = J.JObj [
-  ("initial", J.JStr "Idle"),
-  ("states", J.JArr (L.map J.JStr states)),
-  ("events", J.JArr (L.map J.JStr events)),
-  ("transitions", J.JObj (L.map (fn s -> (s, J.JObj (L.filterMap (fn t -> case t of (a, e, b) ->
-      if a == s then O.Some (e, J.JStr b) else O.None) transitions))) states)),
-  ("resume", J.JObj (L.map (fn s -> (s, J.JStr (resume s))) states)),
-  ("spinnerDelayMs", J.JNum spinnerDelayMs)].
-
-json : String .
-json = J.render document.
+# (no signature: one outside std/media cannot name Media.Machine)
+table = { Media.machine | initial = "Idle", error = "Error", retry = "LoadingManifest",
+  moves = [
+    ("Idle", "play", "LoadingManifest"),
+    ("LoadingManifest", "manifestOk", "Buffering"),
+    ("Buffering", "playing", "Playing"),
+    ("Buffering", "pausedReady", "Paused"),
+    ("Buffering", "pause", "Paused"),
+    ("Buffering", "seek", "Seeking"),
+    ("Playing", "pause", "Paused"),
+    ("Playing", "waiting", "Stalled"),
+    ("Playing", "seek", "Seeking"),
+    ("Playing", "end", "Ended"),
+    ("Paused", "play", "Playing"),
+    ("Paused", "seek", "Seeking"),
+    ("Stalled", "playing", "Playing"),
+    ("Stalled", "pause", "Paused"),
+    ("Stalled", "seek", "Seeking"),
+    ("Seeking", "seeked", "Buffering"),
+    ("Seeking", "seek", "Seeking"),
+    ("Ended", "play", "Seeking"),
+    ("Ended", "seek", "Seeking")],
+  # a spinner appears only after spinnerDelayMs in these (section 7.1)
+  waiting = ["LoadingManifest", "Buffering", "Stalled", "Seeking"],
+  # the states a toggle pauses
+  running = ["LoadingManifest", "Buffering", "Playing", "Stalled", "Seeking"],
+  spinnerDelayMs = 300 }.

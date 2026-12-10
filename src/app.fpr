@@ -1,0 +1,116 @@
+profile extbase.
+# app.fpr -- the origin as one std/live application on one port (decision D2
+# of fprisc's docs/2026-12-10-VIDEO-PLATFORM-ON-STD-LIVE.md):
+#
+#   - route handlers in front (serve.fpr): /o/<hash> objects from the store,
+#     /v/<id> pointers, /health;
+#   - the pages behind them (pages.fpr), each an address: `/` the list of
+#     videos, `/watch/<id>` a video. A session per viewer (D4) renders its own
+#     page; links between pages keep the document (std/live's routes);
+#   - the player is std/media's engine, configured here: this application's
+#     state machine (machine.fpr) and its ABR, a clientcalc expression
+#     src/abr.fpr builds and the page evaluates (D1 B).
+#
+# THE MODEL is the catalogue (read from the pointers at start and every
+# `rescanMs` after, so a new ingest shows up without a restart), what each
+# session is looking at, and how many sessions have played each video (in
+# memory: a restart starts again from 0). The session hears the player's
+# transitions (Saw id state, std/media's reportWith) and counts a play the
+# first time a session's player reaches Playing.
+
+Live = use "std/live".
+G = use "std/view".
+UI = use "std/ui".
+LJ = use "std/livejs".
+Media = use "std/media".
+Abr = use "abr".
+Machine = use "machine".
+Pages = use "pages".
+Serve = use "serve".
+Catalogue = use "catalogue".
+L = use "std/list".
+O = use "std/option".
+
+# Arrive url: std/live's route; Saw id state: the engine's report; Rescan and
+# Scanned: the catalogue read again (from the driver only: sid 0), as
+# Catalogue.read gives it (a message's fields are plain values)
+Msg = Type (Arrive String | Saw String String | Rescan | Scanned (List (String, String, Int))).
+# what a session shows: its page, and whether it has counted a play there
+Seen = Record { page : Pages.Page, counted : Bool }.
+# The model is { videos, sessions : List (Int, Seen), plays : List (String, Int) }
+# and what a session's page is drawn from { page, videos, plays }; neither is
+# declared, because a declaration outside catalogue.fpr cannot name its Entry
+# record (fprisc's docs/2026-12-10-STD-MEDIA.md, "Friction found").
+
+codec = @Msg.
+
+rescanMs = 5000.
+
+fresh : Seen .
+fresh = { page = Pages.Index, counted = False }.
+
+seenOf sid m = case L.find (fn e -> case e of (s, _) -> s == sid) m.sessions of
+    O.Some (_, v) -> v
+  | O.None -> fresh.
+
+put sid v m = { m | sessions = (sid, v) :: L.filter (fn e -> case e of (s, _) -> s != sid) m.sessions }.
+
+playsOf id m = case L.find (fn e -> case e of (k, _) -> k == id) m.plays of O.Some (_, n) -> n | O.None -> 0.
+
+countPlay id m = { m | plays = (id, playsOf id m + 1) :: L.filter (fn e -> case e of (k, _) -> k != id) m.plays }.
+
+# a transition the session heard: the first Playing on a watch page is a play
+heard sid id state m =
+  v = seenOf sid m;
+  case v.page of
+    Pages.Watch here -> if here == id and state == "Playing" and not v.counted then countPlay id (put sid { v | counted = True } m) else m
+  | _ -> m.
+
+update root ev m = case ev of
+    Live.Msg sid (Arrive url) -> (put sid { page = Pages.pageAt url, counted = False } m, Nil)
+  | Live.Msg sid (Saw id state) -> (heard sid id state m, Nil)
+  | Live.Msg sid Rescan -> (m, if sid == 0 then [Live.Run (fn u -> Scanned (Catalogue.read root))] else Nil)
+  | Live.Msg sid (Scanned raw) -> ((if sid == 0 then { m | videos = Catalogue.entries raw } else m), Nil)
+  | Live.Joined sid -> (put sid fresh m, Nil)
+  | Live.Left sid -> ({ m | sessions = L.filter (fn e -> case e of (s, _) -> s != sid) m.sessions }, Nil)
+  | Live.Refused _ _ -> (m, Nil).
+
+project sid m =
+  v = seenOf sid m;
+  { page = v.page, videos = m.videos,
+    plays = (case v.page of Pages.Watch id -> playsOf id m | _ -> 0) }.
+
+titleOf p = case p.page of
+    Pages.Index -> "Videos"
+  | Pages.Watch id -> (case Catalogue.find id p.videos of O.Some v -> v.title | O.None -> "Not found")
+  | Pages.Missing _ -> "Not found".
+
+tree engine most p = case p.page of
+    Pages.Index -> Pages.index p.videos
+  | Pages.Watch id -> (case Catalogue.find id p.videos of
+        O.Some v -> Pages.watch engine most v p.plays
+      | O.None -> Pages.missing "There is no video called \"{id}\".")
+  | Pages.Missing path -> Pages.missing "Nothing is at {path}.".
+
+# std/media's engine for ladders of up to `most` renditions
+engineFor most = { Media.engine | machine = Machine.table, abr = Abr.rule most,
+  report = Media.reportWith codec (fn id state -> Saw id state) Nil }.
+
+# serve the store at ROOT; `ready` is told the port once it listens. Never
+# returns while it serves.
+run : { root : String, host : String, port : Int, quiet : Bool, state : String, ready : Int -> Unit } -> Unit .
+run s =
+  videos = Catalogue.scan s.root;
+  most = Catalogue.most videos;
+  engine = engineFor most;
+  cfg = Serve.config s.root s.quiet;
+  objects = Serve.handler cfg;
+  _ = Live.serveRouted
+    { Live.routedDefaults | address = s.host, port = s.port, store = s.state, title = "Videos", journal = False,
+      script = strcat (LJ.src Unit) (Media.script engine), body = UI.body, ready = s.ready,
+      handlers = [("/o/", objects), ("/v/", objects), ("/health", objects)] }
+    { init = { videos = videos, sessions = Nil, plays = Nil }, update = update s.root, fields = Nil, codec = codec,
+      subs = (fn m -> [Live.Every rescanMs Rescan]),
+      css = (fn p -> ""), cache = Unit, view = (fn sid p cache -> (G.renderStyled (tree engine most p), Unit)),
+      project = project, same = (fn a b -> a == b), route = Arrive, title = titleOf };
+  Unit.

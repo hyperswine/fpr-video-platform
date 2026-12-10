@@ -1,14 +1,13 @@
 # tools/check-browser.sol -- playback in a real browser, against the design's
-# timing contract (section 7.3). It builds build/vp and the ABR cases
-# (tools/abr-vectors.fpr), serves the store on a free port, runs
-# tests/browser/playback.cjs against it and stops the server.
+# timing contract (section 7.3). It builds build/vp, serves the store on a
+# free port, runs tests/browser/playback.cjs against it and stops the server.
 #
 #   fpr sol tools/check-browser.sol [--root=data] [--video=sample] [--runs=3]
 #
 # Needs the video ingested first (fpr sol tools/ingest.sol), Node with
 # Playwright on NODE_PATH, and a Chromium that plays H.264 and AAC:
 # Playwright's own, or the one CHROME_BIN names. Builds with $FPR (default:
-# fpr). The exit status is the check's: 0 when every budget it checks is met.
+# fpr; FPR_HOME as the environment has it). The exit status is the check's: 0 when every budget it checks is met.
 L = use "std/list".
 S = use "std/string".
 O = use "std/option".
@@ -53,7 +52,7 @@ baseIn line = case L.reverse (S.split "http://" (S.trim line)) of
 # the check, against an origin that has said where it listens
 browse : String -> String -> String -> Result Int String .
 browse base video runs = Proc.inheritNow (ProcessSpec
-  ["node", "tests/browser/playback.cjs", base, "build/abr-vectors.json", "build/browser-check.json"]
+  ["node", "tests/browser/playback.cjs", base, "build/browser-check.json"]
   "" [("VIDEO", video), ("RUNS", runs)] "" 0).
 
 argv =
@@ -68,11 +67,9 @@ argv =
         else error "check-browser: {root}/videos/{video}.json is missing; ingest first: fpr sol tools/ingest.sol --root={root} --id={video}");
    _ = needPlaywright Unit;
    fpr = setting "FPR" "fpr";
-   _ = print "building build/vp and build/abr-vectors with {fpr}";
+   _ = print "building build/vp with {fpr}";
    _ = capture ["mkdir", "-p", "build"];  # fpr build does not make the output's directory
    _ = capture [fpr, "build", "src/main.fpr", "-o", "build/vp"];
-   _ = capture [fpr, "build", "tools/abr-vectors.fpr", "-o", "build/abr-vectors"];
-   _ = writeNow "build/abr-vectors.json" (capture ["build/abr-vectors"]);
    server = unwrap (Child.open ["build/vp", "serve", "--root={root}", "--port=0", "--quiet"]);
    (said, server2) = Child.expect "/\n" 10000 server;
    outcome = (case said of

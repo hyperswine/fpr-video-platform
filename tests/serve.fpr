@@ -1,14 +1,17 @@
-# The origin over a real socket, server and client in one process: keep-alive,
-# pipelining, bodies over 64 KiB, ranges, conditional requests, the pages, the
-# refusals and timeouts that end a connection, and a peer that leaves mid-body.
-Serve = use "../src/serve".
+profile extbase.
+# The whole origin over a real socket, server and client in one process: the
+# std/live application (app.fpr) on a free port, with its route handlers.
+# Keep-alive and pipelining through the handlers, bodies over 64 KiB, ranges,
+# conditional requests, the pages' first paint (what a browser without
+# scripts reads), the refusals that end a connection, and a peer that leaves
+# mid-body.
+App = use "../src/app".
 Store = use "../src/store".
-Pages = use "../src/pages".
+PR = use "std/program".
 Test = use "std/test".
 TCP = use "std/tcp".
 ST = use "std/stream".
 F = use "std/file".
-C = use "std/clock".
 P = use "std/path".
 O = use "std/option".
 S = use "std/string".
@@ -83,15 +86,13 @@ main =
   h = case Store.putBytes store O.None clipBytes of Ok x -> x | Err why -> error why;
   _ = F.create (P.join root "videos");
   _ = F.writeText (P.join (P.join root "videos") "clip.json") (pointer h);
-  assets = [Pages.asset "player" "js" "text/javascript; charset=utf-8" "console.log(1)\n",
-    Pages.asset "player" "css" "text/css; charset=utf-8" "body \{}\n"];
-  js = Pages.assetName (O.withDefault ("", "", "", "") (L.head assets));
-  cfg = Serve.config root 1000 4096 True assets;
-  l = case Serve.start cfg "127.0.0.1" 0 of Ok x -> x | Err why -> error why;
-  port = TCP.port l;
+  me = myself 0;
+  _ = spawn (fn self -> App.run { root = root, host = "127.0.0.1", port = 0, quiet = True,
+        state = P.join root "live.kvlog", ready = (fn p -> _ = send me p; Unit) });
+  port = receive me;
   conn = case TCP.connect "127.0.0.1" port of Ok c -> c | Err why -> error why;
   r0 = ST.reader conn;
-  # one connection, many requests
+  # one connection, many requests to the route handlers
   (whole, r1) = exchange conn r0 (get "/o/{h}") False;
   (part, r2) = exchange conn r1 (getWith "/o/{h}" "Range: bytes=10-19") False;
   (tail, r3) = exchange conn r2 (getWith "/o/{h}" "Range: bytes=-5") False;
@@ -102,17 +103,19 @@ main =
   _ = ST.write (strcat (get "/health") (get "/v/clip")) conn;
   (piped1, r7) = response False r6;
   (piped2, r8) = response False r7;
-  (watch, r9) = exchange conn r8 (get "/watch/clip") False;
-  (index, r10) = exchange conn r9 (get "/") False;
-  (script, r11) = exchange conn r10 (get "/app/{js}") False;
-  (missing, r12) = exchange conn r11 (get "/o/{S.repeat 64 "0"}") False;
-  (query, r13) = exchange conn r12 (get "/o/{h}?x=1") False;
-  (noVideo, r14) = exchange conn r13 (get "/watch/nope") False;
-  (preflight, r15) = exchange conn r14 "OPTIONS /o/{h} HTTP/1.1\r\nHost: test\r\nOrigin: http://elsewhere\r\n\r\n" False;
-  (posted, r16) = exchange conn r15 "DELETE /o/{h} HTTP/1.1\r\nHost: test\r\n\r\n" False;
-  (last, r17) = exchange conn r16 (getWith "/health" "Connection: close") False;
-  endOfKeep = closedAfter r17;
+  (missing, r9) = exchange conn r8 (get "/o/{S.repeat 64 "0"}") False;
+  (query, r10) = exchange conn r9 (get "/o/{h}?x=1") False;
+  (noPointer, r11) = exchange conn r10 (get "/v/nope") False;
+  (preflight, r12) = exchange conn r11 "OPTIONS /o/{h} HTTP/1.1\r\nHost: test\r\nOrigin: http://elsewhere\r\n\r\n" False;
+  (posted, r13) = exchange conn r12 "DELETE /o/{h} HTTP/1.1\r\nHost: test\r\n\r\n" False;
+  (healthz, r14) = exchange conn r13 (get "/healthz") False;
+  # a page after objects on the same connection; std/live ends it after a page
+  (index, r15) = exchange conn r14 (get "/") False;
+  endOfPage = closedAfter r15;
   _ = ST.close conn;
+  (watch, _) = once port (get "/watch/clip");
+  (noVideo, _) = once port (get "/watch/nope");
+  (last, endOfKeep) = once port (getWith "/health" "Connection: close");
   # HTTP/1.0: closed unless asked to keep it
   (old, oldAfter) = once port "GET /health HTTP/1.0\r\n\r\n";
   keep10 = case TCP.connect "127.0.0.1" port of
@@ -122,18 +125,10 @@ main =
         (b, _) = exchange c ra "GET /health HTTP/1.0\r\n\r\n" False;
         _ = ST.close c;
         (a, b);
-  # requests that end their connection
-  (garbage, garbageAfter) = once port "NOT A REQUEST\r\n\r\n";
-  (noHost, _) = once port "GET / HTTP/1.1\r\n\r\n";
-  (huge, hugeAfter) = once port (getWith "/" "X-Big: {S.repeat 5000 "a"}");
-  (version, _) = once port "GET / HTTP/2.0\r\nHost: test\r\n\r\n";
-  # an idle connection is closed after idleMs; a half-sent head gets a 408
-  t0 = C.monotonic Unit;
-  idle = case TCP.connect "127.0.0.1" port of
-      Err why -> why
-    | Ok c -> why = closedAfter (ST.reader c); _ = ST.close c; why;
-  idleMs = (C.monotonic Unit - t0) / 1000;
-  (slow, _) = once port "GET / HTTP/1.1\r\nHost: te";
+  # requests under a handler that end their connection
+  (noHost, noHostAfter) = once port "GET /o/{h} HTTP/1.1\r\n\r\n";
+  (version, _) = once port "GET /o/{h} HTTP/2.0\r\nHost: test\r\n\r\n";
+  (withBody, bodyAfter) = once port "GET /health HTTP/1.1\r\nHost: test\r\nContent-Length: 5\r\n\r\nhello";
   # a peer that leaves in the middle of a large body costs only its own
   # connection (a player that seeks drops fetches it no longer needs)
   big = S.repeat 800000 "0123456789";
@@ -147,13 +142,13 @@ main =
         (case head of Ok _ -> "left after the head" | Err why -> why);
   (afterLeft, _) = once port (get "/health");
   (bigWhole, _) = once port (get "/o/{hb}");
-  _ = TCP.stop l;
   _ = F.removeAll root;
-  Test.run [
+  PR.exit (Test.run [
     Test.equal "whole object: 200" 200 (status whole),
     Test.equal "whole object: every byte, over 64 KiB" clipBytes (body whole),
     Test.equal "whole object: Content-Length" (str (strlen clipBytes)) (header "content-length" whole),
     Test.equal "whole object: sniffed as video/mp4" "video/mp4" (header "content-type" whole),
+    Test.equal "whole object: immutable" "public, max-age=31536000, immutable" (header "cache-control" whole),
     Test.equal "whole object: the date is there" True (S.endsWith " GMT" (header "date" whole)),
     Test.equal "keep-alive in 1.1 needs no Connection header" "" (header "connection" whole),
     Test.equal "range: 206" 206 (status part),
@@ -169,20 +164,25 @@ main =
     Test.equal "pipelined: first" "ok\n" (body piped1),
     Test.equal "pipelined: second is the pointer" (pointer h) (body piped2),
     Test.equal "pointer: short cache" "public, max-age=60, stale-while-revalidate=600" (header "cache-control" piped2),
-    Test.equal "watch page: 200" 200 (status watch),
-    Test.equal "watch page: the title, escaped" True (S.contains "<h1>A &lt;clip&gt;</h1>" (body watch)),
-    Test.equal "watch page: loads the hashed script" True (S.contains "/app/{js}" (body watch)),
-    Test.equal "watch page: carries the state machine" True (S.contains "id=\"vp-machine\"" (body watch)),
-    Test.equal "index: links the video" True (S.contains "href=\"/watch/clip\"" (body index)),
-    Test.equal "asset: the script" "console.log(1)\n" (body script),
-    Test.equal "asset: immutable" "public, max-age=31536000, immutable" (header "cache-control" script),
     Test.equal "missing object: 404" 404 (status missing),
     Test.equal "query under /o/: 400" 400 (status query),
-    Test.equal "unknown video page: 404" 404 (status noVideo),
+    Test.equal "unknown pointer: 404" 404 (status noPointer),
     Test.equal "preflight: 204" 204 (status preflight),
     Test.equal "preflight: any origin" "*" (header "access-control-allow-origin" preflight),
     Test.equal "DELETE: 405" 405 (status posted),
     Test.equal "DELETE: Allow" "GET, HEAD, OPTIONS" (header "allow" posted),
+    Test.equal "/healthz under the /health handler: 404" 404 (status healthz),
+    Test.equal "index, after objects on one connection: 200" 200 (status index),
+    Test.equal "index: links the video" True (S.contains "href=\"/watch/clip\"" (body index)),
+    Test.equal "index: the title, escaped" True (S.contains "A &lt;clip&gt;" (body index)),
+    Test.equal "a page ends its connection (std/live)" "closed" endOfPage,
+    Test.equal "watch page: 200" 200 (status watch),
+    Test.equal "watch page: titled by the video" True (S.contains "<title>A &lt;clip&gt;</title>" (body watch)),
+    Test.equal "watch page: the video plays the MP4 without scripts" True (S.contains "src=\"/o/{h}\"" (body watch) and S.contains " controls" (body watch)),
+    Test.equal "watch page: the poster" True (S.contains "poster=\"/o/{h}\"" (body watch)),
+    Test.equal "watch page: the uploader" True (S.contains "test · 0 plays" (body watch)),
+    Test.equal "watch page: std/media's engine is in the page" True (S.contains "data-media" (body watch)),
+    Test.equal "unknown video: says so" True (S.contains "There is no video called" (body noVideo)),
     Test.equal "Connection: close is answered" "close" (header "connection" last),
     Test.equal "Connection: close then closes" "closed" endOfKeep,
     Test.equal "1.0: answered" 200 (status old),
@@ -190,18 +190,14 @@ main =
     Test.equal "1.0: then closes" "closed" oldAfter,
     Test.equal "1.0 keep-alive: kept" "keep-alive" (header "connection" (case keep10 of (a, _) -> a)),
     Test.equal "1.0 keep-alive: a second request" 200 (status (case keep10 of (_, b) -> b)),
-    Test.equal "garbage: 400" 400 (status garbage),
-    Test.equal "garbage: closed" "closed" garbageAfter,
     Test.equal "1.1 without Host: 400" 400 (status noHost),
-    Test.equal "head over --header-bytes: 431" 431 (status huge),
-    Test.equal "431: closed" "closed" hugeAfter,
+    Test.equal "400: closed" "closed" noHostAfter,
     Test.equal "HTTP/2.0 in a 1.x request line: 505" 505 (status version),
-    Test.equal "idle: closed by the server" "closed" idle,
-    Test.that "idle: after about idleMs ({idleMs} ms)" (idleMs >= 900 and idleMs < 3500),
-    Test.equal "half a head: 408" 408 (status slow),
+    Test.equal "a request with a body: answered" 200 (status withBody),
+    Test.equal "a request with a body: then closed" "closed" bodyAfter,
     Test.equal "a peer that leaves mid-body" "left after the head" left,
     Test.equal "after it left: the next connection is answered" 200 (status afterLeft),
     Test.equal "8 MB in one response: the length" (strlen big) (strlen (body bigWhole)),
     Test.that "8 MB in one response: every byte" (body bigWhole == big),
-    Test.equal "no client errors" "" (strJoin "" (L.map problem [whole, part, tail, beyond, headed, fresh, piped1, piped2, watch, index, script]))
-  ].
+    Test.equal "no client errors" "" (strJoin "" (L.map problem [whole, part, tail, beyond, headed, fresh, piped1, piped2, index, watch]))
+  ]).

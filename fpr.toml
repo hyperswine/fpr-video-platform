@@ -1,4 +1,4 @@
-# fpr.toml -- the video platform's origin and tools
+# fpr.toml -- the video platform: one std/live application and its tools
 # (docs/2026-12-01-VIDEO-PLATFORM-PROPOSAL.md; the project format is
 # docs/archive/2026-10-31-PROJECT-WORKFLOW.md in the fprisc repo)
 manifest = 1
@@ -10,7 +10,7 @@ kind = "service"        # cli | service | sol
 entry = "src/main.fpr"
 
 [toolchain]
-fpr = "0.18.0"          # this fpr or a later 0.18.x; 0.19.0 also builds and tests it (README, Tests)
+fpr = "0.20.0"          # std/live routes and handlers, std/media (README, Toolchains)
 
 [target]
 name = "host"
