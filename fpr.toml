@@ -10,7 +10,7 @@ kind = "service"        # cli | service | sol
 entry = "src/main.fpr"
 
 [toolchain]
-fpr = "0.20.0"          # std/live routes and handlers, std/media (README, Toolchains)
+fpr = "0.21.0"          # std/live routes, std/media, std/ed25519 + std/signkey (README, Toolchains)
 
 [target]
 name = "host"

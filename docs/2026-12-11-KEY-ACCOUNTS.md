@@ -95,5 +95,4 @@ everyone wait, but cannot make the server do more than about
 
 - No key rotation: losing the key file loses the account.
 - No proof of work or other cost on sign-up beyond `--signups-per-hour`.
-- The toolchain pin still names 0.20.0; the build needs fprisc with
-  std/signkey (README, You need).
+- Needs FP-RISC 0.21.0, the first release with std/ed25519 and std/signkey.

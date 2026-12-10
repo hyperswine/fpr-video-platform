@@ -11,7 +11,7 @@ anywhere in the repository's application (one exception, below).
 - **Object store.** Content-addressed and append-only. Every object is named
   by the SHA-256 of its bytes, checked as it is written.
 - **One application on one port.** `vp serve` is a std/live application
-  (FP-RISC 0.20.0). Route handlers in front of its pages serve the objects
+  (FP-RISC 0.21.0). Route handlers in front of its pages serve the objects
   (`/o/`) with Range, conditional requests and keep-alive, the video
   pointers (`/v/`) and `/health`.
 - **Pages in std/ui and std/media.** The index and `/watch/ID` are std/ui
@@ -34,11 +34,8 @@ says what the port changed and deleted, and what it measured.
 
 You need:
 
-- FP-RISC with std/ed25519 and std/signkey (the accounts): newer than
-  0.20.0, on fprisc's `std-keys` branch until a release carries them. Build
-  with that checkout: `FPR=$FPRISC/fpr`, and `$FPRISC/fpr ...` in place of
-  `fpr ...` below. It refuses the project's 0.20.0 pin, so run the tests by
-  name with it (`$FPRISC/fpr run tests/abr.fpr` and so on).
+- FP-RISC 0.21.0 as `fpr` (from fprmeta): std/ed25519 and std/signkey,
+  which the accounts use, are new in it.
 - ffmpeg with libx264 and the aac encoder, for the sample.
 
 From a fresh clone:
@@ -372,15 +369,14 @@ std/media (fprisc 0.20.0) removed both. What is left, and what the port hit:
 
 ## Toolchains
 
-`fpr.toml` pins FP-RISC 0.20.0. Until 0.20.0 is released this was built
-and tested with an fprisc checkout at 0.20.0-dev (origin/main `0c51238f`).
-0.19.0 cannot build it: std/live's routes and std/media are new.
+`fpr.toml` pins FP-RISC 0.21.0. 0.20.0 cannot build it: std/ed25519 and
+std/signkey (the key accounts) are new in 0.21.0, as std/live's routes and
+std/media were in 0.20.0.
 
 ## Where it runs
 
 The repository is public at <https://github.com/hyperswine/fpr-video-platform>.
-A build of milestone 1 (the static pages and `web/player.js`), with the
-sample video, is served at <https://video.cswine.cloud/watch/sample>. This
-version is not deployed. Deploying it needs FP-RISC 0.20.0 on the mini and
-WebSocket upgrade headers for `/ws` in the Linode's nginx site, as
-pos.cswine.cloud has; sessions live in the mini's memory.
+It is served at <https://video.cswine.cloud>: `vp serve` on the mini behind
+the Linode's nginx, which caches `/o/` and `/app/` and passes `/ws` through
+with the WebSocket upgrade. `vp` is built here; it links only libSystem, so
+the mini needs no FP-RISC.
