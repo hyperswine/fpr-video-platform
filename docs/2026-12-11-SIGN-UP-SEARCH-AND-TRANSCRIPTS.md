@@ -78,6 +78,10 @@ It lists what follows the draft, what does not, and what was measured.
   (auto-generated)", source: "machine"}`, using the language whisper
   detected.
 - A video with no audio stream, or with no speech, gets `transcript: none`.
+  On game sound and music whisper wrote filler even with VAD ("Thank you.",
+  "Bye.", a lone kana) on three of the Terra II videos, so a transcript of
+  fewer than 4 words and 24 bytes, once stock phrases are dropped, counts as
+  no speech (`Transcribe.speech`).
 - `vp serve --whisper=... --whisper-model=... --vad-model=...` queues a
   transcript after each upload. At start it also queues one for every video
   whose pointer has no transcript state. One job runs at a time, ingests and
@@ -132,7 +136,7 @@ It lists what follows the draft, what does not, and what was measured.
 
 ## Checks
 
-- `tests/content.fpr` (44): WebVTT read, tidy and render; words, matching,
+- `tests/content.fpr` (48): WebVTT read, tidy and render; whisper filler told from speech; words, matching,
   ranking and snippets; tags; the sign-up rules; describe, captions and
   retire on a scratch pointer; the thumbnail fallback.
 - `tests/upload.fpr` (39), over a socket:

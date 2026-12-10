@@ -163,7 +163,7 @@ until the server is restarted.
 fpr test tests/*.fpr
 ```
 
-That runs the eleven test files, 453 checks:
+That runs the eleven test files, 457 checks:
 
 - the store;
 - request heads, ranges and every response header, without a socket;

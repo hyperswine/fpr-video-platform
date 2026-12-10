@@ -6,6 +6,7 @@ Search = use "../src/search".
 Ingest = use "../src/ingest".
 Accounts = use "../src/accounts".
 Catalogue = use "../src/catalogue".
+Transcribe = use "../src/transcribe".
 Test = use "std/test".
 PR = use "std/program".
 F = use "std/file".
@@ -77,6 +78,11 @@ main =
     Test.equal "vtt: render and parse again" [(1000, 61500, "a < b & c --> d")]
       (cuesOf (Vtt.render [{ start = 1000, end = 61500, text = "a < b & c --> d" }])),
     Test.equal "vtt: an hour's time" "01:02:03.004" (Vtt.timeText 3723004),
+    # speech or whisper's filler
+    Test.that "speech: filler is not" (not (Transcribe.speech [{ start = 0, end = 900, text = "Thank you." }, { start = 2000, end = 2500, text = "Bye." }])),
+    Test.that "speech: a lone kana is not" (not (Transcribe.speech [{ start = 0, end = 200, text = "ん" }])),
+    Test.that "speech: a sentence is" (Transcribe.speech [{ start = 0, end = 2000, text = "Hello and welcome to this." }]),
+    Test.that "speech: Japanese without spaces is" (Transcribe.speech [{ start = 0, end = 2000, text = "今日はタワーを建てます" }]),
     # words
     Test.equal "words: split at punctuation, lower-cased" ["terra", "ii", "faction", "hq", "2"] (Search.words "Terra-II: Faction HQ #2!"),
     Test.equal "words: UTF-8 stays inside words, uncased" ["café", "crème", "Ünïcode"] (Search.words "Café crème, Ünïcode"),

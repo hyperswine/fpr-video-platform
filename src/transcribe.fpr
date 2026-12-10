@@ -17,7 +17,7 @@
 #   4. the cues are tidied (vtt.fpr: empty and repeated cues dropped, times
 #      inside the video), stored as an object, and named in the pointer as a
 #      caption with source "machine", labelled "auto-generated". A transcript
-#      with no cues records "transcript": "none".
+#      that is not speech (`speech`) records "transcript": "none".
 #
 # The engine is a program started with an argument list, so another one with
 # the same contract (16 kHz mono in; WebVTT and a detected language out) can
@@ -27,6 +27,7 @@ Store = use "store".
 Catalogue = use "catalogue".
 Ingest = use "ingest".
 Vtt = use "vtt".
+Search = use "search".
 F = use "std/file".
 J = use "std/jsondoc".
 P = use "std/path".
@@ -84,7 +85,7 @@ work job dir = case Catalogue.pointerText job.root job.id of
       next (Vtt.parse vttText) (fn cues0 ->
         cues = Vtt.tidy entry.duration cues0;
         lang = languageIn (case F.readText "{dir}/out.json" of Ok t -> t | Err _ -> "");
-        if cues == Nil then next (Catalogue.withCaption job.root job.id "" "" "" "none") (fn _ -> Ok job.id)
+        if not (speech cues) then next (Catalogue.withCaption job.root job.id "" "" "" "none") (fn _ -> Ok job.id)
         else
         next (stage job "storing the transcript ({L.length cues} cues)") (fn _ ->
         next (case F.writeText "{dir}/transcript.vtt" (Vtt.render cues) of Ok _ -> Ok Unit | Err why -> Err "cannot write {dir}/transcript.vtt: {why}") (fn _ ->
@@ -102,3 +103,18 @@ run job =
   _ = (case result of Err why -> Catalogue.withCaption job.root job.id "" "" "" "failed: {why}" | Ok _ -> Ok Unit);
   _ = Ingest.say job.status (case result of Ok id -> "done {id}" | Err why -> "failed {why}");
   result.
+
+# whether the cues are speech. On music and game sound whisper writes a
+# word or two of filler ("Thank you.", "Bye.", a lone kana): with the stock
+# phrases dropped, speech is at least 4 words or 24 bytes of text (for
+# languages written without spaces)
+speech : List Vtt.Cue -> Bool .
+speech cues =
+  kept = L.filter (fn c -> not (L.member (S.join " " (Search.words c.text)) filler)) cues;
+  words = L.sum (L.map (fn c -> L.length (Search.words c.text)) kept);
+  bytes = L.sum (L.map (fn c -> strlen (S.trim c.text)) kept);
+  words >= 4 or bytes >= 24.
+
+filler : List String .
+filler = ["thank you", "thanks", "thank you very much", "thanks for watching", "thank you for watching",
+  "bye", "bye bye", "you", "okay", "ok", "oh", "uh", "um", "hmm", "music", "applause", "silence"].
