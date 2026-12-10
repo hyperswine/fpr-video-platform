@@ -1,87 +1,97 @@
-# accounts.fpr -- the accounts that may upload, their passwords, the devices
-# that stay signed in, and the brake on guessing.
+profile extbase.
+# accounts.fpr -- accounts made of keys: the handles, the file, the
+# challenges, and the brake on failed proofs.
 #
-# ACCOUNTS are ROOT/accounts.jsonl, one JSON object a line, written only by
-# `vp user` (main.fpr); the last line for a username wins:
+# AN ACCOUNT is an Ed25519 public key (std/signkey keeps the private key in the
+# person's browser) and the name typed at sign-up. Its handle is
 #
-#   {"op":"user","username":"ada","name":"Ada L.","salt":HEX,"iterations":600000,"hash":HEX,"at":1765400000}
+#   NAME#TAG      e.g. ada#k3f9x2
 #
-# The hash is PBKDF2-HMAC-SHA256 (pbkdf2.fpr) of the password with a 16-byte
-# random salt, 32 bytes, at the iteration count the line names, so the count
-# can be raised later without breaking older lines. The server reads the file
-# again for every sign-in, so `vp user add` and `vp user passwd` take effect
-# at once, without a restart. Accounts are made on the server (`vp user add`)
-# or by signing up at /register (app.fpr), which appends the same line;
-# `signupProblem` is the form's rules, a little stricter than the server's.
+# where TAG is the first 30 bits of the SHA-256 of the public key, in
+# lower-case base32 (6 characters). Names repeat; a handle does not: the key
+# decides the tag, and a handle that is taken is refused at sign-up (the page
+# then makes another key). A handle is never given to another key. There are
+# no passwords: signing in is signing the session's challenge.
 #
-# SIGN-INS are ROOT/signins.jsonl (std/journal), written only by the server:
+# ACCOUNTS are ROOT/keys.jsonl, one JSON object a line, written by the server
+# at sign-up and by `vp user remove` (main.fpr):
 #
-#   {"op":"in","token":SHA256HEX,"username":"ada","salt":HEX,"at":...}
-#   {"op":"out","token":SHA256HEX,"at":...}
+#   {"op":"key","handle":"ada#k3f9x2","name":"ada","public":HEX,"at":1765400000}
+#   {"op":"remove","handle":"ada#k3f9x2","at":1765400100}
 #
-# A device that signs in gets 32 random bytes (64 hex digits) as a token,
-# which the page keeps in localStorage; only the token's SHA-256 is written.
-# The line keeps the account's salt at the time: a new password (a new salt)
-# ends every device signed in under the old one. A token lasts `days` days.
+# The server reads the file again for every proof, so a removal takes effect
+# at once. The older password accounts (accounts.jsonl, signins.jsonl) are not
+# read any more; videos uploaded under them keep their uploader's name and
+# have no owner who can edit them.
 #
-# THE BRAKE. A failed sign-in counts against the username tried and against
-# the session (the browser tab) that tried it. When either has `limit`
-# failures within `window` seconds, sign-ins for it are refused until the
-# oldest of them is `window` seconds old. Usernames that do not exist count
-# the same as ones that do, and cost the same hashing, so neither the message
-# nor the time says which names exist.
+# A CHALLENGE is `purpose`, a newline and 32 random bytes in hex, made for one
+# session and spent by its first answer. std/signkey puts its own prefix in
+# front of what the browser signs, and Keys.verify checks the same.
+#
+# THE BRAKE. A check costs about 80 ms of the server's time, so a signature
+# that does not verify counts three ways: against the session (the browser
+# tab), against the key it was sent for (a reload is a new session), and
+# against the site. A session or a key with `limit` failures within `window`
+# seconds gets no challenge until the oldest of them is `window` seconds old;
+# the site does the same at 20 times `limit`, which holds every sign-in up
+# while someone sends signatures with fresh keys.
 
-Pbkdf2 = use "pbkdf2".
+Keys = use "std/signkey".
 F = use "std/file".
 ST = use "std/stream".
 D = use "std/digest".
 E = use "std/encoding".
 J = use "std/jsondoc".
 P = use "std/path".
-Proc = use "std/proc".
 S = use "std/string".
 L = use "std/list".
 O = use "std/option".
 
-Account = Record { username : String, name : String, salt : String, iterations : Int, hash : String, at : Int }.
+Account = Record { handle : String, name : String, public : String, at : Int }.
 
-# OWASP's 2023 figure for PBKDF2-HMAC-SHA256; about 2.8 s on an Apple M4
-defaultIterations = 600000.
+keysPath : String -> String .
+keysPath root = P.join root "keys.jsonl".
 
-accountsPath : String -> String .
-accountsPath root = P.join root "accounts.jsonl".
+purpose = "video-platform/signin".
 
-signinsPath : String -> String .
-signinsPath root = P.join root "signins.jsonl".
+challengeOf : String -> String .
+challengeOf nonce = "{purpose}\n{nonce}".
 
-# ---- names ------------------------------------------------------------------------
+# ---- names and handles ----------------------------------------------------------------
 
-# lower-case letters, digits, '.', '_' and '-', starting with a letter or digit
-validUsername : String -> Bool .
-validUsername u = strlen u > 0 and alnum (charAt u 0) and
-  S.allChars (fn c -> alnum c or c == 46 or c == 95 or c == 45) u.
+# lower-case letters, digits and '-', starting with a letter or digit
+validName : String -> Bool .
+validName n = strlen n > 0 and alnum (charAt n 0) and S.allChars (fn c -> alnum c or c == 45) n.
 
 alnum : Int -> Bool .
 alnum c = (c >= 97 and c <= 122) or (c >= 48 and c <= 57).
 
-# a display name: not empty, no control characters
-validName : String -> Bool .
-validName n = strlen (S.trim n) > 0 and S.allChars (fn c -> c >= 32 and c != 127) n.
-
-# what is wrong with a sign-up, in words ("" when nothing is): the username
-# as validUsername, 3 to 32 bytes long (it is shown in the header and on
-# every video); a display name; a password of at least `minPassword` bytes,
-# not the username, typed the same twice
-signupProblem : Int -> String -> String -> String -> String -> String .
-signupProblem minPassword username name password again =
-  if strlen username < 3 or strlen username > 32 then "A username is 3 to 32 characters long."
-  else if not (validUsername username) then "A username is lower-case letters, digits, '.', '_' and '-', starting with a letter or digit."
-  else if not (validName name) then "Give a display name: it is shown on your videos."
-  else if strlen (S.trim name) > 64 then "A display name is at most 64 characters long."
-  else if strlen password < minPassword then "A password is at least {minPassword} characters long."
-  else if password == username then "The password cannot be the username."
-  else if password != again then "The two passwords are not the same."
+# what is wrong with a name typed at sign-up, in words ("" when nothing is)
+nameProblem : String -> String .
+nameProblem n =
+  if strlen n < 3 or strlen n > 24 then "A name is 3 to 24 characters long."
+  else if not (validName n) then "A name is lower-case letters, digits and '-', starting with a letter or digit."
   else "".
+
+# a title or a description line: not empty, no control characters
+validText : String -> Bool .
+validText t = strlen (S.trim t) > 0 and S.allChars (fn c -> c >= 32 and c != 127) t.
+
+base32 = "abcdefghijklmnopqrstuvwxyz234567".
+
+# the key's tag: 30 bits of its SHA-256, 6 characters
+tagOf : String -> String .
+tagOf publicHex =
+  d = D.finishBytes (D.update (case E.fromHex publicHex of Ok key -> key | Err _ -> publicHex) D.init);
+  bits = charAt d 0 * 16777216 + charAt d 1 * 65536 + charAt d 2 * 256 + charAt d 3;
+  strJoin "" (L.map (fn i -> substr base32 (band (BITSHIFTR bits (27 - 5 * i)) 31) 1) (L.range 0 5)).
+
+handleOf : String -> String -> String .
+handleOf name publicHex = "{name}#{tagOf publicHex}".
+
+# a handle as a file name: ada#k3f9x2 -> ada-k3f9x2
+fileSafe : String -> String .
+fileSafe handle = S.replace "#" "-" handle.
 
 # ---- randomness ---------------------------------------------------------------------
 
@@ -96,26 +106,14 @@ randomBytes n = case F.open "/dev/urandom" "r" of
 randomHex : Int -> Result String String .
 randomHex n = case randomBytes n of Ok b -> Ok (E.hex b) | Err why -> Err why.
 
-# ---- the hash -------------------------------------------------------------------------
-
-# the stored hash of a password, as hex
-hashOf : String -> String -> Int -> String .
-hashOf password saltHex iterations =
-  salt = case E.fromHex saltHex of Ok b -> b | Err _ -> saltHex;
-  E.hex (Pbkdf2.derive password salt (if iterations < 1 then 1 else iterations) 32).
-
-# a new account line's record (the salt is fresh)
-make : String -> String -> String -> Int -> Int -> Result Account String .
-make username name password iterations at = case randomHex 16 of
-    Err why -> Err why
-  | Ok salt -> Ok { username = username, name = S.trim name, salt = salt, iterations = iterations,
-      hash = hashOf password salt iterations, at = at }.
-
 # ---- the file -------------------------------------------------------------------------
 
-lineOf : Account -> String .
-lineOf a = J.render (J.JObj [("op", J.JStr "user"), ("username", J.JStr a.username), ("name", J.JStr a.name),
-  ("salt", J.JStr a.salt), ("iterations", J.JNum a.iterations), ("hash", J.JStr a.hash), ("at", J.JNum a.at)]).
+keyLine : Account -> String .
+keyLine a = J.render (J.JObj [("op", J.JStr "key"), ("handle", J.JStr a.handle), ("name", J.JStr a.name),
+  ("public", J.JStr a.public), ("at", J.JNum a.at)]).
+
+removeLine : String -> Int -> String .
+removeLine handle at = J.render (J.JObj [("op", J.JStr "remove"), ("handle", J.JStr handle), ("at", J.JNum at)]).
 
 text : String -> J.Json -> String .
 text name doc = case J.get name doc of Ok (J.JStr t) -> t | _ -> "".
@@ -123,117 +121,100 @@ text name doc = case J.get name doc of Ok (J.JStr t) -> t | _ -> "".
 number : String -> J.Json -> Int .
 number name doc = case J.get name doc of Ok (J.JNum n) -> n | _ -> 0.
 
-# the accounts in the file's lines, in the order first added, the last line
-# for a name winning; lines
-# that are not account lines are skipped
+# the accounts in the file's lines, in the order added; a removal takes its
+# handle out (the handle stays spent: `spent` lists every handle ever made).
+# Lines that are not well-formed are skipped
 parse : String -> List Account .
-parse body = L.reverse (L.fold (fn acc line -> case J.parse line of
-    Ok doc -> if text "op" doc == "user" and validUsername (text "username" doc)
-        then
-          a = { username = text "username" doc, name = text "name" doc, salt = text "salt" doc,
-                iterations = number "iterations" doc, hash = text "hash" doc, at = number "at" doc };
-          if L.any (fn o -> o.username == a.username) acc then L.map (fn o -> if o.username == a.username then a else o) acc
-          else a :: acc
-        else acc
-  | Err _ -> acc) Nil (L.filter (fn l -> S.trim l != "") (S.split "\n" body))).
+parse body = L.reverse (L.fold (fn acc doc ->
+    if text "op" doc == "key" then
+      a = { handle = text "handle" doc, name = text "name" doc, public = text "public" doc, at = number "at" doc };
+      if a.handle == handleOf a.name a.public and validName a.name and Keys.validPublic a.public
+         and not (L.any (fn o -> o.handle == a.handle or o.public == a.public) acc) then a :: acc
+      else acc
+    else if text "op" doc == "remove" then L.filter (fn o -> o.handle != text "handle" doc) acc
+    else acc) Nil (docs body)).
+
+docs : String -> List J.Json .
+docs body = L.filterMap (fn line -> case J.parse line of Ok doc -> O.Some doc | Err _ -> O.None)
+  (L.filter (fn l -> S.trim l != "") (S.split "\n" body)).
+
+# every handle and key the file ever recorded, removed or not
+spent : String -> List (String, String) .
+spent body = L.filterMap (fn doc -> if text "op" doc == "key" then O.Some (text "handle" doc, text "public" doc) else O.None) (docs body).
+
+readBody : String -> Result String String .
+readBody root =
+  path = keysPath root;
+  if not (F.exists path) then Ok ""
+  else case F.readText path of
+    Ok body -> Ok body
+  | Err why -> Err "cannot read {path}: {why}".
 
 # every account (none when there is no file)
 load : String -> Result (List Account) String .
-load root =
-  path = accountsPath root;
-  if not (F.exists path) then Ok Nil
-  else case F.readText path of
-    Ok body -> Ok (parse body)
-  | Err why -> Err "cannot read {path}: {why}".
+load root = case readBody root of Ok body -> Ok (parse body) | Err why -> Err why.
 
-find : String -> List Account -> O.Option Account .
-find username accounts = L.find (fn a -> a.username == username) accounts.
+byPublic : String -> List Account -> O.Option Account .
+byPublic publicHex accounts = L.find (fn a -> a.public == publicHex) accounts.
 
-# append one account line; the file is made readable by its owner only
-append : String -> Account -> Result Unit String .
-append root a =
-  path = accountsPath root;
-  fresh = not (F.exists path);
+byHandle : String -> List Account -> O.Option Account .
+byHandle handle accounts = L.find (fn a -> a.handle == handle) accounts.
+
+append : String -> String -> Result Unit String .
+append root line =
+  path = keysPath root;
   case F.create root of
     Err why -> Err "cannot create {root}: {why}"
-  | Ok _ -> case F.appendText path (strcat (lineOf a) "\n") of
-    Err why -> Err "cannot write {path}: {why}"
-  | Ok _ -> if fresh then (case Proc.run ["chmod", "600", path] of
-        Ok r -> if r.status == 0 then Ok Unit else Err "chmod 600 {path}: {r.err}"
-      | Err why -> Err "chmod 600 {path}: {why}") else Ok Unit.
+  | Ok _ -> (case F.appendText path (strcat line "\n") of
+      Err why -> Err "cannot write {path}: {why}"
+    | Ok _ -> Ok Unit).
 
-# a new account; refused when the name is taken or not valid
-add : String -> String -> String -> String -> Int -> Int -> Result Account String .
-add root username name password iterations at =
-  if not (validUsername username) then Err "a username is lower-case letters, digits, '.', '_' and '-', starting with a letter or digit"
-  else if not (validName name) then Err "a display name must not be empty or hold control characters"
-  else if password == "" then Err "the password is empty"
+# a new account for a key; refused when the name is not valid, the key is not
+# a key, the key was ever used, or the handle was ever made
+add : String -> String -> String -> Int -> Result Account String .
+add root name publicHex at =
+  if nameProblem name != "" then Err (nameProblem name)
+  else if not (Keys.validPublic publicHex) then Err "not an Ed25519 public key"
+  else case readBody root of
+    Err why -> Err why
+  | Ok body ->
+      handle = handleOf name publicHex;
+      used = spent body;
+      if L.any (fn h -> case h of (_, p) -> p == publicHex) used then Err "this key already has an account"
+      else if L.any (fn h -> case h of (hh, _) -> hh == handle) used then Err "the handle {handle} is taken"
+      else
+        a = { handle = handle, name = name, public = publicHex, at = at };
+        (case append root (keyLine a) of Err why -> Err why | Ok _ -> Ok a).
+
+# take an account out (its handle and key stay spent)
+remove : String -> String -> Int -> Result Unit String .
+remove root handle at = case load root of
+    Err why -> Err why
+  | Ok accounts -> (case byHandle handle accounts of
+      O.None -> Err "there is no account {handle}"
+    | O.Some _ -> append root (removeLine handle at)).
+
+# ---- proofs ---------------------------------------------------------------------------------
+
+# what a session's answer to its challenge comes to, read against the file:
+#   Ok (account, False)  the key's account: signed in
+#   Ok (account, True)   a new account for `registering` (not ""), made now
+#   Err "bad"            the signature does not verify
+#   Err "none"           a good signature from a key with no account, and no sign-up asked for
+#   Err why              the file, or the sign-up, refused
+prove : String -> String -> String -> String -> String -> Int -> Result (Account, Bool) String .
+prove root publicHex challenge signature registering at =
+  if not (Keys.verify publicHex challenge signature) then Err "bad"
   else case load root of
     Err why -> Err why
-  | Ok accounts -> (case find username accounts of
-      O.Some _ -> Err "there is already an account called {username}"
-    | O.None -> (case make username name password iterations at of
-        Err why -> Err why
-      | Ok a -> (case append root a of Err why -> Err why | Ok _ -> Ok a))).
-
-# a new password (and salt) for an account
-passwd : String -> String -> String -> Int -> Int -> Result Account String .
-passwd root username password iterations at =
-  if password == "" then Err "the password is empty"
-  else case load root of
-    Err why -> Err why
-  | Ok accounts -> (case find username accounts of
-      O.None -> Err "there is no account called {username}"
-    | O.Some old -> (case make username old.name password iterations at of
-        Err why -> Err why
-      | Ok a -> (case append root a of Err why -> Err why | Ok _ -> Ok a))).
-
-# the account when the password is its own. A name with no account costs the
-# same hashing (at `iterations`), so the time does not say which names exist.
-verify : List Account -> String -> String -> Int -> O.Option Account .
-verify accounts username password iterations = case find username accounts of
-    O.Some a -> if Pbkdf2.same (hashOf password a.salt a.iterations) a.hash then O.Some a else O.None
-  | O.None -> _ = hashOf password "00000000000000000000000000000000" iterations; O.None.
-
-# ---- sign-ins ------------------------------------------------------------------------------
-
-# a signed-in device: the token's hash, the username, the account's salt then, when
-Device = Record { token : String, username : String, salt : String, at : Int }.
-
-inLine : Device -> String .
-inLine d = J.render (J.JObj [("op", J.JStr "in"), ("token", J.JStr d.token), ("username", J.JStr d.username),
-  ("salt", J.JStr d.salt), ("at", J.JNum d.at)]).
-
-outLine : String -> Int -> String .
-outLine token at = J.render (J.JObj [("op", J.JStr "out"), ("token", J.JStr token), ("at", J.JNum at)]).
-
-# the devices still signed in, from the journal's lines (oldest first)
-devicesOf : List String -> List Device .
-devicesOf lines = L.fold (fn acc line -> case J.parse line of
-    Ok doc ->
-      if text "op" doc == "in" then { token = text "token" doc, username = text "username" doc, salt = text "salt" doc, at = number "at" doc } :: acc
-      else if text "op" doc == "out" then L.filter (fn d -> d.token != text "token" doc) acc
-      else acc
-  | Err _ -> acc) Nil lines.
-
-tokenHash : String -> String .
-tokenHash token = D.sha256 token.
-
-# the account a token signs in, if it is known, not older than `days` days,
-# and issued under the account's current password
-resume : List Device -> List Account -> Int -> Int -> String -> O.Option Account .
-resume devices accounts days now token =
-  h = tokenHash token;
-  case L.find (fn d -> Pbkdf2.same d.token h) devices of
-    O.None -> O.None
-  | O.Some d -> if now - d.at > days * 86400 then O.None
-      else case find d.username accounts of
-        O.Some a -> if a.salt == d.salt then O.Some a else O.None
-      | O.None -> O.None.
+  | Ok accounts -> (case byPublic publicHex accounts of
+      O.Some a -> Ok (a, False)
+    | O.None -> if registering == "" then Err "none"
+        else (case add root registering publicHex at of Ok a -> Ok (a, True) | Err why -> Err why)).
 
 # ---- the brake ------------------------------------------------------------------------------
 
-# failures: (who, when) -- who is "user:NAME" or "tab:SID"
+# failures: (who, when) -- who is "tab:SID", "key:PUBLIC" or "site"
 Brake = Record { limit : Int, window : Int }.
 
 # the failures still inside the window
@@ -247,9 +228,14 @@ waitFor b now fails who =
   if L.length mine < b.limit then 0
   else (L.fold (fn m t -> if t < m then t else m) now mine) + b.window - now.
 
-# a failed sign-in, counted against both
-fail : Brake -> Int -> String -> Int -> List (String, Int) -> List (String, Int) .
-fail b now username sid fails = ("user:{username}", now) :: ("tab:{sid}", now) :: recent b now fails.
+# a failed proof, counted against the session, the key and the site
+fail : Brake -> Int -> Int -> String -> List (String, Int) -> List (String, Int) .
+fail b now sid publicHex fails = ("tab:{sid}", now) :: ("key:{publicHex}", now) :: ("site", now) :: recent b now fails.
+
+# seconds until a session may have a challenge for a key (0: now)
+held : Brake -> Int -> List (String, Int) -> Int -> String -> Int .
+held b now fails sid publicHex = L.fold (fn m w -> if w > m then w else m) 0
+  [waitFor b now fails "tab:{sid}", waitFor b now fails "key:{publicHex}", waitFor { b | limit = b.limit * 20 } now fails "site"].
 
 # how long a wait is, in words
 waitText : Int -> String .

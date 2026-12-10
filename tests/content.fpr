@@ -1,10 +1,9 @@
-# Content: WebVTT (vtt.fpr), search (search.fpr), tags (ingest.fpr), the
-# sign-up rules (accounts.fpr) and the pointer changes (catalogue.fpr), each
-# checked without a server.
+# Content: WebVTT (vtt.fpr), search (search.fpr), tags (ingest.fpr) and the
+# pointer changes (catalogue.fpr), each checked without a server. (The
+# sign-up name rules are in tests/accounts.fpr.)
 Vtt = use "../src/vtt".
 Search = use "../src/search".
 Ingest = use "../src/ingest".
-Accounts = use "../src/accounts".
 Catalogue = use "../src/catalogue".
 Transcribe = use "../src/transcribe".
 Test = use "std/test".
@@ -111,14 +110,6 @@ main =
     Test.that "tags: a tag longer than 32 is refused" (not (isOk (Ingest.tagsOf (S.repeat 33 "x")))),
     Test.equal "tags: none" (Ok Nil) (Ingest.tagsOf "  "),
     # sign-up rules
-    Test.equal "sign-up: fine" "" (Accounts.signupProblem 10 "ada" "Ada L." "a long passphrase" "a long passphrase"),
-    Test.that "sign-up: a short username" (Accounts.signupProblem 10 "ad" "Ada" "a long passphrase" "a long passphrase" != ""),
-    Test.that "sign-up: a long username" (Accounts.signupProblem 10 (S.repeat 33 "a") "Ada" "a long passphrase" "a long passphrase" != ""),
-    Test.that "sign-up: an upper-case username" (Accounts.signupProblem 10 "Ada" "Ada" "a long passphrase" "a long passphrase" != ""),
-    Test.that "sign-up: no display name" (Accounts.signupProblem 10 "ada" "  " "a long passphrase" "a long passphrase" != ""),
-    Test.that "sign-up: a short password" (S.contains "at least 10" (Accounts.signupProblem 10 "ada" "Ada" "short" "short")),
-    Test.that "sign-up: the password is the username" (Accounts.signupProblem 3 "adalovelace" "Ada" "adalovelace" "adalovelace" != ""),
-    Test.that "sign-up: two different passwords" (S.contains "not the same" (Accounts.signupProblem 10 "ada" "Ada" "a long passphrase" "a long passphrase!")),
     # pointer changes
     Test.that "describe: written" (isOk described),
     Test.equal "describe: the title, description and tags" ("New title", "Line one\nline two", ["a", "b"]) (entry.title, entry.description, entry.tags),

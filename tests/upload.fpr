@@ -1,21 +1,24 @@
 profile extbase.
-# Accounts and an upload end to end, server and client in one process: an
-# account made in a scratch root, the whole application on a free port, and
-# a WebSocket client that speaks to it as the page does. It signs in (after a
-# wrong password), sends a short generated video as the file picker would,
-# gives it a description and tags, presses Upload, and waits for Done; then
-# the video is in the catalogue with the account's display name, and search
-# finds it by a word of its description and by a tag. Its uploader edits the
-# details and retires it. A second connection is signed in by the device
-# token alone; a third that sends a driver's answer itself is not; signing out
-# writes the journal. Signing up: a new account, a taken name, a short
-# password, and a forged answer.
+# Accounts and an upload end to end, server and client in one process: the
+# whole application on a free port in a scratch root, and a WebSocket client
+# that speaks to it as the page does, std/signkey's script included (it signs
+# with tests/signer.fpr). It signs up (after a bad name): the page is told to
+# make a key, shows it and signs the challenge. It sends a short generated
+# video as the file picker would, gives it a description and tags, presses
+# Upload, and waits for Done; then the video is in the catalogue under the
+# handle, and search finds it by a word of its description and by a tag. Its
+# uploader edits the details and retires it. A second connection with the
+# key is signed in by its signature; refused signatures meet the brake; a page
+# that answers for the driver, or signs unasked, is not believed; a key with
+# no account is told so; another person takes the same name with another tag;
+# signing out forgets the page's key.
 #
 # The ingest runs as `build/vp ingest`, so the test builds build/vp when it is
 # missing or older than a source file, and needs ffmpeg and ffprobe on PATH.
 App = use "../src/app".
 Pages = use "../src/pages".
 Accounts = use "../src/accounts".
+Signer = use "lib/signer".
 G = use "std/view".
 J = use "std/jsondoc".
 E = use "std/encoding".
@@ -120,8 +123,32 @@ ensureVp u =
 
 field name doc = case J.get name doc of Ok (J.JStr t) -> t | _ -> "".
 
-# what a page mirrors: the token, the sign-up names, the tags, the search box
-form tok user name tags q = { tok = tok, user = user, name = name, pw = "", pw2 = "", title = "", desc = "", tags = tags, q = q, etitle = "", edesc = "", etags = tags }.
+# what a page mirrors: the sign-up name, the tags, the search box
+form name tags q = { name = name, title = "", desc = "", tags = tags, q = q, etitle = "", edesc = "", etags = tags }.
+
+# std/signkey's answers, as its page script sends them: the open wire and the page's values
+sendOpen conn wire args = ST.write (frameOf (J.render (J.JObj [("msg", J.JStr wire), ("arg", J.JStr (J.render (J.JArr (L.map J.JStr args))))]))) conn.
+sendFound conn pub = sendOpen conn (G.openWire 1 "*" App.codec (Pages.KeyFound "")) [pub].
+sendSigned conn pub sig = sendOpen conn (G.openWire 2 "*" App.codec (Pages.KeySigned "" "")) [pub, sig].
+
+# the order in a std/signkey emit frame: (op, message)
+orderOf frame = case frame of
+    Ok t -> (case J.parse t of
+        Ok doc -> (case J.parse (field "detail" doc) of Ok d -> (field "op" d, field "message" d) | Err _ -> ("", ""))
+      | Err _ -> ("", ""))
+  | Err _ -> ("", "").
+
+# a connection's key shown and its challenge answered: the next signkey order, signed with `seed`
+answer conn seed r =
+  (frame, _, r2) = until "\"emit\":\"signkey\"" 10000 r;
+  (op, message) = orderOf frame;
+  _ = sendSigned conn (Signer.publicHex seed) (Signer.signHex seed message);
+  (op, message, r2).
+
+# RFC 8032's test seeds: the tester's key, another person's, and a key with no account
+seedT = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60".
+seed2 = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb".
+seed3 = "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7".
 
 main =
   vp = ensureVp Unit;
@@ -133,32 +160,35 @@ main =
     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", clip];
   _ = (case made of Ok r -> if r.status == 0 then Unit else error "ffmpeg: {r.err}" | Err why -> error "ffmpeg: {why}");
   clipBytes = case F.readBytes clip of Ok b -> b | Err why -> error why;
-  _ = (case Accounts.add root "tester" "Test Person" "open sesame" 2000 1 of Ok _ -> Unit | Err why -> error why);
+  pubT = Signer.publicHex seedT;
   me = myself 0;
   _ = spawn (fn self -> App.run { root = root, host = "127.0.0.1", port = 0, quiet = True, state = P.join root "live.kvlog",
         ffmpeg = "ffmpeg", ffprobe = "ffprobe", vp = vp, maxUpload = 12000000, ingestLimitS = 600,
-        iterations = 2000, lockoutAfter = 5, lockoutS = 900, signinDays = 30,
-        registration = True, signupsPerHour = 20, minPassword = 10, uploadsPerDay = 20, whisper = "", whisperModel = "", vadModel = "",
+        lockoutAfter = 2, lockoutS = 900,
+        registration = True, signupsPerHour = 20, uploadsPerDay = 20, whisper = "", whisperModel = "", vadModel = "",
         ready = (fn p -> _ = send me p; Unit) });
   port = receive me;
   (_, upload0) = get port "/upload";
-  # sign in, after a wrong password
-  (c, r0) = connect port "/signin";
-  (_, _, r1) = until "Sign in" 5000 r0;
-  _ = sendMsg c (Pages.SignIn "tester" "open says me");
-  (wrong, _, r2) = until "Wrong username or password." 10000 r1;
-  _ = sendMsg c (Pages.SignIn "Tester " "open sesame");
-  (tokFrame, signedSeen, r3) = until "\"emit\":\"locals\"" 10000 r2;
-  token = case tokFrame of
-      Ok t -> (case J.parse t of Ok doc -> (case J.parse (field "detail" doc) of Ok d -> field "tok" d | Err _ -> "") | Err _ -> "")
-    | Err _ -> "";
-  (moved, _, r4) = until "\"url\":\"/upload\"" 5000 r3;
-  (uploadPage, pageSeen, r5) = until "Upload a video" 5000 r4;
+  # signing up: a bad name, then a name; the page makes its key and signs the challenge
+  (c, r0) = connect port "/register";
+  (_, _, r1) = until "Make an account" 5000 r0;
+  _ = sendMsg c (Pages.Register "x");
+  (shortName, _, r1a) = until "3 to 24 characters" 5000 r1;
+  _ = sendMsg c (Pages.Register " Tester ");
+  (createFrame, _, r2) = until "\"emit\":\"signkey\"" 5000 r1a;
+  _ = sendFound c pubT;
+  (signOp, challengeText, r3) = answer c seedT r2;
+  (moved, _, r4) = until "\"url\":\"/signin\"" 15000 r3;
+  (accountPage, accountSeen, r5) = until "Your account is made" 5000 r4;
+  _ = sendMsg c (Pages.SaveKey);
+  (saveFrame, _, r5a) = until "\"emit\":\"signkey\"" 5000 r5;
+  _ = sendMsg c (Pages.Arrive "/upload");
+  (uploadPage, pageSeen, r5b) = until "Upload a video" 5000 r5a;
   # the file, as the picker sends it, then Upload
   t0 = Sys.timeUs Unit;
   _ = sendUpload c "clip.mp4:{E.base64 clipBytes}";
-  (received, _, r6) = until "is here: give it a title" 10000 r5;
-  _ = sendMsg c (Pages.Mirror (form "" "Tester" "Test Person" "Terra, Clips  #Testing" ""));
+  (received, _, r6) = until "is here: give it a title" 10000 r5b;
+  _ = sendMsg c (Pages.Mirror (form "" "Terra, Clips  #Testing" ""));
   _ = sendMsg c (Pages.Upload "  An End-to-End Clip! " "A generated test pattern with a sine tone, for the zeppelin check.");
   (doneFrame, progress, r7) = until "/watch/an-end-to-end-clip" 120000 r6;
   ingestMs = (Sys.timeUs Unit - t0) / 1000;
@@ -177,71 +207,81 @@ main =
   (_, _, r7a) = until "Your video" 5000 r7;
   _ = sendMsg c (Pages.Edit "an-end-to-end-clip");
   (_, _, r7b) = until "Edit the details" 5000 r7a;
-  _ = sendMsg c (Pages.Mirror (form "" "" "" "renamed" ""));
+  _ = sendMsg c (Pages.Mirror (form "" "renamed" ""));
   _ = sendMsg c (Pages.SaveEdit "an-end-to-end-clip" "A Renamed Clip" "Now about hot-air balloons.");
   (saved, _, r7c) = until "Saved." 10000 r7b;
   edited = case F.readText (P.join (P.join root "videos") "an-end-to-end-clip.json") of Ok t -> (case J.parse t of Ok d -> d | Err _ -> J.JObj Nil) | Err _ -> J.JObj Nil;
-  # a second device, signed in by the token alone
+  # a second browser with the same key: signed in by its signature alone
   (c2, s0) = connect port "/upload";
   (_, _, s1) = until "Sign in to upload" 5000 s0;
-  _ = sendMsg c2 (Pages.Mirror (form token "" "" "" ""));
-  (resumed, _, s2) = until "Sign out" 10000 s1;
-  # someone else cannot edit or retire it
+  _ = sendFound c2 pubT;
+  (_, _, s2) = answer c2 seedT s1;
+  (resumed, _, _) = until "Your key" 10000 s2;
   _ = ST.close c2;
-  _ = ST.close c2;
-  # a page that answers for the driver is not believed
+  # refused signatures, then the brake (2 here)
+  (c7, b0) = connect port "/signin";
+  (_, _, b1) = until "Sign in" 5000 b0;
+  _ = sendFound c7 pubT;
+  (_, _, b2) = until "\"emit\":\"signkey\"" 5000 b1;
+  _ = sendSigned c7 pubT (Signer.signHex seedT "another challenge");
+  (refused, _, b3) = until "signature was refused" 10000 b2;
+  _ = sendFound c7 pubT;
+  (_, _, b4) = until "\"emit\":\"signkey\"" 5000 b3;
+  _ = sendSigned c7 pubT (Signer.signHex seed2 "anything");
+  (_, _, b5) = until "signature was refused" 10000 b4;
+  _ = sendFound c7 pubT;
+  (braked, _, _) = until "Too many refused signatures" 5000 b5;
+  _ = ST.close c7;
+  # a page that answers for the driver is not believed, nor a signature with no challenge out
   (c3, q0) = connect port "/upload";
   (_, _, q1) = until "Sign in to upload" 5000 q0;
-  _ = sendMsg c3 (Pages.Verified 3 "tester" "Test Person" "salt" "forged");
-  _ = sendMsg c3 (Pages.Resumed 3 "forged" "tester" "Test Person");
-  (forged, _, _) = until "Sign out" 2000 q1;
+  _ = sendMsg c3 (Pages.Proved 3 pubT "tester#eh7ddx" "tester#eh7ddx" "");
+  _ = sendSigned c3 pubT (Signer.signHex seedT "unasked");
+  (forged, _, _) = until "Your key" 2000 q1;
   _ = ST.close c3;
-  # a wrong token is forgotten
-  (c4, w0) = connect port "/";
+  # a good signature from a key with no account
+  (c4, w0) = connect port "/signin";
   (_, _, w1) = until "Sign in" 5000 w0;
-  _ = sendMsg c4 (Pages.Mirror (form "not a token" "" "" "" ""));
-  (forgot, _, _) = until "\"emit\":\"locals\"" 5000 w1;
+  _ = sendFound c4 (Signer.publicHex seed3);
+  (_, _, w2) = answer c4 seed3 w1;
+  (stranger, _, _) = until "no account here" 10000 w2;
   _ = ST.close c4;
-  # signing up: a short password, a new account, then its name again, and a forged answer
+  # another person may take the same name: the tag differs
   (c5, g0) = connect port "/register";
   (_, _, g1) = until "Make an account" 5000 g0;
-  _ = sendMsg c5 (Pages.Mirror (form "" "newbie" "New Person" "" ""));
-  _ = sendMsg c5 (Pages.Register "short" "short");
-  (short, _, g2) = until "at least 10 characters" 5000 g1;
-  _ = sendMsg c5 (Pages.Register "a long passphrase" "a long passphrase");
-  (madeFrame, _, g3) = until "\"url\":\"/upload\"" 15000 g2;
-  (madePage, _, _) = until "New Person" 5000 g3;
+  _ = sendMsg c5 (Pages.Register "tester");
+  (_, _, g2) = until "\"emit\":\"signkey\"" 5000 g1;
+  _ = sendFound c5 (Signer.publicHex seed2);
+  (_, _, g3) = answer c5 seed2 g2;
+  (secondTester, _, _) = until "tester#hh3rhu" 15000 g3;
   _ = ST.close c5;
-  (c6, h0) = connect port "/register";
-  (_, _, h1) = until "Make an account" 5000 h0;
-  _ = sendMsg c6 (Pages.Mirror (form "" "Newbie" "Another" "" ""));
-  _ = sendMsg c6 (Pages.Register "a long passphrase" "a long passphrase");
-  (takenName, _, h2) = until "That username is taken." 15000 h1;
-  _ = sendMsg c6 (Pages.Registered 6 "mallory" "Mallory" "salt" "forged" "");
-  (forgedUp, _, _) = until "Sign out" 2000 h2;
-  _ = ST.close c6;
-  accountsAfter = case Accounts.load root of Ok a -> L.map (fn x -> x.username) a | Err _ -> Nil;
+  accountsAfter = case Accounts.load root of Ok a -> L.map (fn x -> x.handle) a | Err _ -> Nil;
+  keysFile = case F.readText (Accounts.keysPath root) of Ok t -> t | Err _ -> "";
   # the uploader retires the video
   _ = sendMsg c (Pages.Retire "an-end-to-end-clip");
   (_, _, r8a) = until "Retire this video?" 5000 r7c;
   _ = sendMsg c (Pages.ConfirmRetire "an-end-to-end-clip");
   (retired, _, r8) = until "\"url\":\"/\"" 10000 r8a;
   retiredGone = not (F.exists (P.join (P.join root "videos") "an-end-to-end-clip.json")) and F.exists (P.join (P.join root "retired") "an-end-to-end-clip.json");
-  # signing out
+  # signing out: the page is told to forget its key, then tells it has none
   _ = sendMsg c Pages.SignOut;
-  (out, _, _) = until "Sign in" 5000 r8;
+  (forgetFrame, _, r9) = until "\"emit\":\"signkey\"" 5000 r8;
+  _ = sendFound c "";
+  (out, _, _) = until "Sign up" 5000 r9;
   _ = ST.close c;
-  journal = case F.readText (Accounts.signinsPath root) of Ok t -> t | Err _ -> "";
   leftovers = case F.list (P.join root "tmp") of Ok ns -> ns | Err _ -> ["?"];
   _ = F.removeAll root;
   isOk = fn r -> case r of Ok _ -> True | Err _ -> False;
   PR.exit (Test.run [
     Test.that "/upload signed out: says to sign in" (S.contains "Sign in to upload" upload0),
-    Test.that "a wrong password: the uniform message" (isOk wrong),
-    Test.equal "the right password: a 64-digit token for the device" 64 (strlen token),
-    Test.that "the username is trimmed and lower-cased" (isOk tokFrame),
-    Test.that "signing in moves the page to /upload" (isOk moved),
-    Test.that "the upload page, with the display name" (isOk uploadPage and S.contains "Test Person" pageSeen),
+    Test.that "sign-up: a short name is refused" (isOk shortName),
+    Test.equal "sign-up: the page is told to make a key" ("create", "") (orderOf createFrame),
+    Test.equal "sign-up: then to sign a challenge" "sign" signOp,
+    Test.that "sign-up: the challenge names its purpose and 64 hex digits" (S.startsWith "video-platform/signin\n" challengeText and strlen challengeText == 22 + 64),
+    Test.that "sign-up: the account is made and the page moved to the account page" (isOk moved and isOk accountPage),
+    Test.that "sign-up: the name is trimmed and lower-cased, the tag the key's" (S.contains "tester#eh7ddx" accountSeen),
+    Test.equal "the key file is offered under the handle" ("save", "") (orderOf saveFrame),
+    Test.that "the upload page, with the handle" (isOk uploadPage and S.contains "tester#eh7ddx" pageSeen),
     Test.that "the file is received" (isOk received),
     Test.that "the upload reaches Done, linked to its watch page" (isOk doneFrame),
     Test.that "it was shown working on the way" (S.contains "working" progress),
@@ -257,23 +297,21 @@ main =
       (field "title" edited, field "description" edited, (case J.get "tags" edited of Ok t -> J.render t | Err _ -> "")),
     Test.that "retiring: the page moves to the index" (isOk retired),
     Test.that "retiring: the pointer moves to retired/" retiredGone,
-    Test.that "sign-up: a short password is refused" (isOk short),
-    Test.that "sign-up: the new account is signed in and moved to /upload" (isOk madeFrame and isOk madePage),
-    Test.that "sign-up: the name is taken now (case folded)" (isOk takenName),
-    Test.that "sign-up: a page cannot answer for the driver" (not (isOk forgedUp)),
-    Test.equal "sign-up: the accounts" ["tester", "newbie"] accountsAfter,
     Test.equal "the pointer: the title" "An End-to-End Clip!" (field "title" pointer),
-    Test.equal "the pointer: the uploader is the display name" "Test Person" (field "uploader" pointer),
-    Test.equal "the pointer: the account" "tester" (field "account" pointer),
+    Test.equal "the pointer: the uploader is the handle" "tester#eh7ddx" (field "uploader" pointer),
+    Test.equal "the pointer: the account is the handle" "tester#eh7ddx" (field "account" pointer),
     Test.equal "the pointer is served" 200 vStatus,
-    Test.that "the index lists it with the uploader" (indexStatus == 200 and S.contains "href=\"/watch/an-end-to-end-clip\"" index and S.contains "Test Person" index),
-    Test.that "its watch page plays it" (watchStatus == 200 and S.contains "Test Person · 0 plays" watch and S.contains "data-media" watch),
-    Test.that "a second connection is signed in by the token" (isOk resumed),
-    Test.that "a page cannot sign itself in by answering for the driver" (not (isOk forged)),
-    Test.that "an unknown token is cleared from the page" (isOk forgot),
-    Test.that "signing out moves the page to the index" (isOk out),
-    Test.equal "the journal: two sign-ins (one by signing up), one sign-out" (2, 1) (S.count "\"op\":\"in\"" journal, S.count "\"op\":\"out\"" journal),
-    Test.that "the journal holds the token's hash, not the token" (not (S.contains token journal) and S.contains (Accounts.tokenHash token) journal),
-    Test.that "the journal holds no password" (not (S.contains "sesame" journal)),
+    Test.that "the index lists it with the uploader" (indexStatus == 200 and S.contains "href=\"/watch/an-end-to-end-clip\"" index and S.contains "tester#eh7ddx" index),
+    Test.that "its watch page plays it" (watchStatus == 200 and S.contains "tester#eh7ddx · 0 plays" watch and S.contains "data-media" watch),
+    Test.that "a second browser with the key is signed in by its signature" (isOk resumed),
+    Test.that "a signature of something else is refused" (isOk refused),
+    Test.that "two refused signatures: no more challenges for a while" (isOk braked),
+    Test.that "a page cannot sign itself in by answering for the driver or signing unasked" (not (isOk forged)),
+    Test.that "a key with no account: told so" (isOk stranger),
+    Test.that "a second account may use the same name" (isOk secondTester),
+    Test.equal "the accounts" ["tester#eh7ddx", "tester#hh3rhu"] accountsAfter,
+    Test.that "the accounts file holds public keys only" (S.contains pubT keysFile and not (S.contains seedT keysFile)),
+    Test.equal "signing out: the page is told to forget its key" ("forget", "") (orderOf forgetFrame),
+    Test.that "signing out: then the page is signed out" (isOk out),
     Test.equal "the upload's files are removed" Nil (L.filter (fn n -> S.startsWith "upload-" n) leftovers)
   ]).

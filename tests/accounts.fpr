@@ -1,10 +1,11 @@
 profile extbase.
-# Accounts without a server: HMAC-SHA256 and PBKDF2-HMAC-SHA256 against their
-# published vectors, adding and checking accounts in a scratch root, signed-in
-# devices, the brake on guessing; and the pure parts of an upload: video IDs
-# from titles, the ladder for a source's height, reading ffprobe's answer.
-Pbkdf2 = use "../src/pbkdf2".
+# Accounts without a server: Ed25519 signing (the tests' own, tests/signer.fpr)
+# against RFC 8032's vectors, names, tags and handles, adding, proving and
+# removing accounts in a scratch root, the brake on refused signatures; and
+# the pure parts of an upload: video IDs from titles, the ladder for a
+# source's height, reading ffprobe's answer.
 Accounts = use "../src/accounts".
+Signer = use "lib/signer".
 Ingest = use "../src/ingest".
 App = use "../src/app".
 Catalogue = use "../src/catalogue".
@@ -15,15 +16,6 @@ F = use "std/file".
 S = use "std/string".
 L = use "std/list".
 O = use "std/option".
-
-bytes : Int -> Int -> String .
-bytes n b = strJoin "" (L.map (fn i -> chr b) (L.range 1 n)).
-
-hmacHex key msg = E.hex (Pbkdf2.hmac key msg).
-derived p s c n = E.hex (Pbkdf2.derive p s c n).
-
-usernameOf : O.Option { username : String, name : String, salt : String, iterations : Int, hash : String, at : Int } -> String .
-usernameOf r = case r of O.Some a -> a.username | O.None -> "".
 
 isErr : Result a String -> Bool .
 isErr r = case r of Ok _ -> False | Err _ -> True.
@@ -41,109 +33,102 @@ audioStream = "\{\"codec_type\": \"audio\", \"channels\": 2}".
 coverStream = "\{\"codec_type\": \"video\", \"width\": 600, \"height\": 600, \"disposition\": \{\"attached_pic\": 1}}".
 movFormat = "\{\"format_name\": \"mov,mp4,m4a,3gp,3g2,mj2\", \"duration\": \"139.066667\"}".
 
+# RFC 8032's test keys 1 to 3: the seeds and their public keys
+seed1 = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60".
+pub1 = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a".
+seed2 = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb".
+pub2 = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c".
+seed3 = "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7".
+pub3 = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025".
+
+rawSign seedHex msgHex = case (E.fromHex seedHex, E.fromHex msgHex) of
+    (Ok s, Ok m) -> E.hex (Signer.sign s m)
+  | _ -> "".
+
+proofText r = case r of Ok (a, made) -> "{a.handle} {made}" | Err why -> why.
+
 main =
   root = "build/test-accounts-{Sys.timeUs Unit}";
-  added = Accounts.add root "ada" "Ada Lovelace" "correct horse" 1000 100;
-  again = Accounts.add root "ada" "Someone Else" "x" 1000 101;
-  badName = Accounts.add root "Ada!" "Ada" "x" 1000 102;
-  badDisplay = Accounts.add root "bob" "   " "x" 1000 103;
-  empty = Accounts.add root "bob" "Bob" "" 1000 104;
-  bob = Accounts.add root "bob" "Bob" "hunter2" 1200 105;
+  c = Accounts.challengeOf "00ff";
+  sig1 = Signer.signHex seed1 c;
+  sig3 = Signer.signHex seed3 c;
+  ada = Accounts.add root "ada" pub1 100;
+  sameKey = Accounts.add root "bob" pub1 101;
+  badKey = Accounts.add root "bob" "zz" 102;
+  badName = Accounts.add root "Bob" pub2 103;
+  bob = Accounts.add root "bob" pub2 104;
   accounts = case Accounts.load root of Ok a -> a | Err why -> error why;
-  right = Accounts.verify accounts "ada" "correct horse" 1000;
-  wrong = Accounts.verify accounts "ada" "correct horsE" 1000;
-  nobody = Accounts.verify accounts "carol" "correct horse" 1000;
-  bobRight = Accounts.verify accounts "bob" "hunter2" 1000;
-  adaSalt = case Accounts.find "ada" accounts of O.Some a -> a.salt | O.None -> "";
-  changed = Accounts.passwd root "ada" "battery staple" 1500 200;
-  missingPasswd = Accounts.passwd root "carol" "x" 1000 201;
+  signedIn = Accounts.prove root pub1 c sig1 "" 200;
+  wrongSig = Accounts.prove root pub1 c sig3 "" 201;
+  otherChallenge = Accounts.prove root pub1 (Accounts.challengeOf "00fe") sig1 "" 202;
+  garbage = Accounts.prove root pub1 c "00" "" 203;
+  noAccount = Accounts.prove root pub3 c sig3 "" 204;
+  signedUp = Accounts.prove root pub3 c sig3 "carol" 205;
+  again = Accounts.prove root pub3 c sig3 "dave" 206;
+  removed = Accounts.remove root (Accounts.handleOf "ada" pub1) 300;
+  removedTwice = Accounts.remove root (Accounts.handleOf "ada" pub1) 301;
+  reused = Accounts.add root "ada" pub1 302;
   after = case Accounts.load root of Ok a -> a | Err why -> error why;
-  oldPassword = Accounts.verify after "ada" "correct horse" 1000;
-  newPassword = Accounts.verify after "ada" "battery staple" 1000;
-  adaAfter = Accounts.find "ada" after;
-  # junk lines in the file are skipped, the last line for a name wins
-  _ = F.appendText (Accounts.accountsPath root) "not json\n\{\"op\":\"other\"}\n\n";
+  # junk and forged lines in the file are skipped: a handle that is not its key's
+  _ = F.appendText (Accounts.keysPath root) "not json\n\{\"op\":\"other\"}\n\n\{\"op\":\"key\",\"handle\":\"eve#eh7ddx\",\"name\":\"eve\",\"public\":\"{pub2}\",\"at\":1}\n";
   withJunk = case Accounts.load root of Ok a -> a | Err why -> error why;
   noFile = Accounts.load "{root}/nowhere";
-  # devices
-  tokA = "aaaa";
-  tokB = "bbbb";
-  devices = Accounts.devicesOf [
-    Accounts.inLine { token = Accounts.tokenHash tokA, username = "bob", salt = (case Accounts.find "bob" after of O.Some a -> a.salt | O.None -> ""), at = 1000 },
-    Accounts.inLine { token = Accounts.tokenHash tokB, username = "bob", salt = "old", at = 1000 },
-    Accounts.inLine { token = Accounts.tokenHash "cccc", username = "bob", salt = "x", at = 1000 },
-    Accounts.outLine (Accounts.tokenHash "cccc") 1001];
-  oldSaltDevices = Accounts.devicesOf [Accounts.inLine { token = Accounts.tokenHash tokA, username = "ada", salt = adaSalt, at = 1000 }];
-  # the brake: 3 failures in 60 s
+  # the brake: 3 refused signatures in 60 s
   b = { limit = 3, window = 60 };
-  f1 = Accounts.fail b 100 "ada" 7 Nil;
-  f2 = Accounts.fail b 110 "ada" 8 f1;
-  f3 = Accounts.fail b 120 "ada" 9 f2;
-  t3 = Accounts.fail b 120 "x" 7 (Accounts.fail b 110 "y" 7 f1);
+  f3 = Accounts.fail b 120 7 "k1" (Accounts.fail b 110 7 "k1" (Accounts.fail b 100 7 "k1" Nil));
+  # a key tried from three tabs
+  k3 = Accounts.fail b 120 9 "k2" (Accounts.fail b 110 8 "k2" (Accounts.fail b 100 7 "k2" Nil));
+  # fresh keys from fresh tabs, 60 of them: the site
+  site = L.fold (fn acc i -> Accounts.fail b 100 i "x{i}" acc) Nil (L.range 1 60);
   _ = F.removeAll root;
   PR.exit (Test.run [
-    # RFC 4231, test cases 1, 2 and 6
-    Test.equal "HMAC-SHA256, RFC 4231 case 1" "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7" (hmacHex (bytes 20 11) "Hi There"),
-    Test.equal "HMAC-SHA256, RFC 4231 case 2" "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" (hmacHex "Jefe" "what do ya want for nothing?"),
-    Test.equal "HMAC-SHA256, RFC 4231 case 6 (a key longer than a block)" "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-      (hmacHex (bytes 131 170) "Test Using Larger Than Block-Size Key - Hash Key First"),
-    # PBKDF2-HMAC-SHA256 (RFC 7914 section 11's inputs; the c = 1, 2, 4096 values are the widely published ones)
-    Test.equal "PBKDF2, c = 1" "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b" (derived "password" "salt" 1 32),
-    Test.equal "PBKDF2, c = 2" "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43" (derived "password" "salt" 2 32),
-    Test.equal "PBKDF2, c = 4096" "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a" (derived "password" "salt" 4096 32),
-    Test.equal "PBKDF2, 40 bytes (two blocks)" "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9"
-      (derived "passwordPASSWORDpassword" "saltSALTsaltSALTsaltSALTsaltSALTsalt" 4096 40),
-    Test.equal "RFC 7914 section 11, P = \"passwd\", c = 1, 64 bytes"
-      "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"
-      (derived "passwd" "salt" 1 64),
-    Test.that "same: equal strings" (Pbkdf2.same "abcdef" "abcdef"),
-    Test.that "same: one byte differs" (not (Pbkdf2.same "abcdef" "abcdeF")),
-    Test.that "same: a prefix is not the same" (not (Pbkdf2.same "abc" "abcdef")),
-    Test.that "same: empty is empty" (Pbkdf2.same "" ""),
-    Test.that "same: empty is not a NUL byte" (not (Pbkdf2.same "" (chr 0))),
-    # names
-    Test.that "a username: lower-case letters, digits, . _ -" (Accounts.validUsername "terra-ii_bot.2"),
-    Test.that "not a username: upper case" (not (Accounts.validUsername "Ada")),
-    Test.that "not a username: a leading dash" (not (Accounts.validUsername "-ada")),
-    Test.that "not a username: a space" (not (Accounts.validUsername "a b")),
-    Test.that "not a username: empty" (not (Accounts.validUsername "")),
+    # the tests' signer
+    Test.equal "signer: RFC 8032 test 1's public key" pub1 (Signer.publicHex seed1),
+    Test.equal "signer: RFC 8032 test 1's signature (empty message)"
+      "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b" (rawSign seed1 ""),
+    Test.equal "signer: RFC 8032 test 2's signature (one byte)"
+      "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00" (rawSign seed2 "72"),
+    Test.equal "signer: RFC 8032 test 3's public key" pub3 (Signer.publicHex seed3),
+    # names, tags and handles
+    Test.equal "a name: 3 to 24 lower-case letters, digits and -" "" (Accounts.nameProblem "terra-ii"),
+    Test.that "not a name: 2 characters" (Accounts.nameProblem "ab" != ""),
+    Test.that "not a name: 25 characters" (Accounts.nameProblem (S.repeat 25 "a") != ""),
+    Test.that "not a name: upper case" (Accounts.nameProblem "Ada" != ""),
+    Test.that "not a name: a leading dash" (Accounts.nameProblem "-ada" != ""),
+    Test.that "not a name: '.' or '_'" (Accounts.nameProblem "a.b" != "" and Accounts.nameProblem "a_b" != ""),
+    Test.equal "tags: 30 bits of the key's SHA-256 in base32" ["eh7ddx", "hh3rhu", "3lahhy"] (L.map Accounts.tagOf [pub1, pub2, pub3]),
+    Test.equal "a handle" "ada#eh7ddx" (Accounts.handleOf "ada" pub1),
+    Test.equal "a handle as a file name" "ada-eh7ddx" (Accounts.fileSafe "ada#eh7ddx"),
+    Test.that "a challenge names its purpose" (S.startsWith "video-platform/signin\n" c),
     # the file
-    Test.equal "add: the account" "ada" (case added of Ok a -> a.username | Err why -> why),
-    Test.equal "add: the iterations are stored" 1000 (case added of Ok a -> a.iterations | Err _ -> 0),
-    Test.equal "add: a 16-byte salt" 32 (case added of Ok a -> strlen a.salt | Err _ -> 0),
-    Test.that "add: the hash is not the password" (case added of Ok a -> not (S.contains "correct horse" a.hash) and strlen a.hash == 64 | Err _ -> False),
-    Test.that "add: a taken name is refused" (isErr again and S.contains "already" (errText again)),
-    Test.that "add: an invalid username is refused" (isErr badName),
-    Test.that "add: a blank display name is refused" (isErr badDisplay),
-    Test.that "add: an empty password is refused" (isErr empty),
-    Test.equal "add: a second account" "bob" (case bob of Ok a -> a.username | Err why -> why),
-    Test.equal "two accounts, in the order added" ["ada", "bob"] (L.map (fn a -> a.username) accounts),
-    Test.equal "verify: the right password" "ada" (usernameOf right),
-    Test.equal "verify: the right display name" "Ada Lovelace" (case right of O.Some a -> a.name | O.None -> ""),
-    Test.equal "verify: a wrong password" "" (usernameOf wrong),
-    Test.equal "verify: a name with no account" "" (usernameOf nobody),
-    Test.equal "verify: each account at its own iterations" "bob" (usernameOf bobRight),
-    Test.that "passwd: changed" (not (isErr changed)),
-    Test.that "passwd: a name with no account is refused" (isErr missingPasswd),
-    Test.equal "passwd: the old password no longer works" "" (usernameOf oldPassword),
-    Test.equal "passwd: the new one does" "ada" (usernameOf newPassword),
-    Test.that "passwd: a new salt, the name kept, the new count" (case adaAfter of O.Some a -> a.salt != adaSalt and a.name == "Ada Lovelace" and a.iterations == 1500 | O.None -> False),
-    Test.equal "passwd: still two accounts" 2 (L.length after),
-    Test.equal "junk lines are skipped" ["ada", "bob"] (L.map (fn a -> a.username) withJunk),
+    Test.equal "add: the handle" "ada#eh7ddx" (case ada of Ok a -> a.handle | Err why -> why),
+    Test.that "add: a key with an account is refused" (S.contains "already has an account" (errText sameKey)),
+    Test.that "add: not a key" (isErr badKey),
+    Test.that "add: not a name" (isErr badName),
+    Test.equal "two accounts, in the order added" ["ada#eh7ddx", "bob#hh3rhu"] (L.map (fn a -> a.handle) accounts),
+    Test.equal "by key" "bob#hh3rhu" (case Accounts.byPublic pub2 accounts of O.Some a -> a.handle | O.None -> ""),
+    # proofs
+    Test.equal "prove: the key's account" "ada#eh7ddx False" (proofText signedIn),
+    Test.equal "prove: another key's signature" "bad" (proofText wrongSig),
+    Test.equal "prove: a signature of another challenge" "bad" (proofText otherChallenge),
+    Test.equal "prove: not a signature" "bad" (proofText garbage),
+    Test.equal "prove: a good signature, no account, no sign-up" "none" (proofText noAccount),
+    Test.equal "prove: a sign-up makes the account" "carol#3lahhy True" (proofText signedUp),
+    Test.equal "prove: a key with an account signs in, whatever name is asked for" "carol#3lahhy False" (proofText again),
+    Test.that "remove: done" (not (isErr removed)),
+    Test.that "remove: not twice" (isErr removedTwice),
+    Test.that "remove: the key cannot make another account" (S.contains "already has an account" (errText reused)),
+    Test.equal "after removing" ["bob#hh3rhu", "carol#3lahhy"] (L.map (fn a -> a.handle) after),
+    Test.equal "junk lines and a handle that is not its key's are skipped" ["bob#hh3rhu", "carol#3lahhy"] (L.map (fn a -> a.handle) withJunk),
     Test.equal "no file: no accounts" (Ok 0) (case noFile of Ok a -> Ok (L.length a) | Err why -> Err why),
-    # devices
-    Test.equal "devices: signed out ones are gone" 2 (L.length devices),
-    Test.equal "resume: a known token" "bob" (usernameOf (Accounts.resume devices after 30 2000 tokA)),
-    Test.equal "resume: an unknown token" "" (usernameOf (Accounts.resume devices after 30 2000 "dddd")),
-    Test.equal "resume: a token signed in under an old password" "" (usernameOf (Accounts.resume devices after 30 2000 tokB)),
-    Test.equal "resume: a token older than the days allowed" "" (usernameOf (Accounts.resume devices after 30 (1000 + 31 * 86400) tokA)),
-    Test.equal "resume: a new password ends the devices of the old one" "" (usernameOf (Accounts.resume oldSaltDevices after 30 2000 tokA)),
     # the brake
-    Test.equal "brake: two failures, no wait" 0 (Accounts.waitFor b 115 f2 "user:ada"),
-    Test.equal "brake: three failures, until the first is a window old" 40 (Accounts.waitFor b 120 f3 "user:ada"),
-    Test.equal "brake: then free again" 0 (Accounts.waitFor b 160 f3 "user:ada"),
-    Test.equal "brake: another name is not held" 0 (Accounts.waitFor b 120 f3 "user:bob"),
-    Test.equal "brake: a tab that tried three names is held" 40 (Accounts.waitFor b 120 t3 "tab:7"),
+    Test.equal "brake: three refused, until the first is a window old" 40 (Accounts.waitFor b 120 f3 "tab:7"),
+    Test.equal "brake: then free again" 0 (Accounts.waitFor b 160 f3 "tab:7"),
+    Test.equal "brake: another tab is not held" 0 (Accounts.waitFor b 120 f3 "tab:8"),
+    Test.equal "brake: a key refused in three tabs is held in a fourth" 40 (Accounts.held b 120 k3 10 "k2"),
+    Test.equal "brake: another key in a fresh tab is not" 0 (Accounts.held b 120 k3 10 "k9"),
+    Test.equal "brake: 60 refusals site-wide hold every challenge" 40 (Accounts.held b 120 site 99 "new"),
+    Test.equal "brake: 59 do not" 0 (Accounts.held b 120 (L.drop 3 site) 99 "new"),
     Test.equal "brake: the wait in words" "2 minutes" (Accounts.waitText 61),
     # video IDs
     Test.equal "slug: words" "hiveform-vs-republic-vi" (Ingest.slug "Hiveform vs Republic VI"),

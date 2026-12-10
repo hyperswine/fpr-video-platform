@@ -34,11 +34,11 @@ says what the port changed and deleted, and what it measured.
 
 You need:
 
-- FP-RISC 0.20.0 as `fpr` (from fprmeta): std/live's routes and route
-  handlers and std/media are new in it. Until it is released, build with an
-  fprisc checkout at 0.20.0-dev: `FPR_HOME=$FPRISC $FPRISC/fpr ...` in place
-  of `fpr ...` below. That compiler refuses the project's 0.20.0 pin, so run
-  the tests by name with it (`fpr run tests/abr.fpr` and so on).
+- FP-RISC with std/ed25519 and std/signkey (the accounts): newer than
+  0.20.0, on fprisc's `std-keys` branch until a release carries them. Build
+  with that checkout: `FPR=$FPRISC/fpr`, and `$FPRISC/fpr ...` in place of
+  `fpr ...` below. It refuses the project's 0.20.0 pin, so run the tests by
+  name with it (`$FPRISC/fpr run tests/abr.fpr` and so on).
 - ffmpeg with libx264 and the aac encoder, for the sample.
 
 From a fresh clone:
@@ -75,16 +75,15 @@ The `vp` command:
 ```text
 vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--quiet]
           [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--max-upload-mb=12] [--ingest-limit-s=1800]
-          [--hash-iterations=600000] [--lockout-after=5] [--lockout-s=900] [--signin-days=30]
-          [--registration=open|closed] [--signups-per-hour=20] [--min-password=10] [--uploads-per-day=20]
+          [--lockout-after=5] [--lockout-s=900]
+          [--registration=open|closed] [--signups-per-hour=20] [--uploads-per-day=20]
           [--whisper=PROG --whisper-model=FILE [--vad-model=FILE]]
 vp ingest [--root=data] --id=ID --title=TITLE [--uploader=NAME] [--account=USER] [--description=TEXT] [--tags=WORDS]
           [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--status=FILE] [--base64] [--keep-work] [--limit-s=1800] FILE
 vp transcribe [--root=data] --whisper=PROG --model=FILE [--vad-model=FILE] [--ffmpeg=ffmpeg] [--force] ID...
 vp thumbs [--root=data] [--ffmpeg=ffmpeg] [ID...]   320-pixel list thumbnails (serve makes missing ones at start)
-vp user add    [--root=data] [--iterations=600000] --name=NAME USERNAME   the password is stdin's first line
-vp user passwd [--root=data] [--iterations=600000] USERNAME
-vp user list   [--root=data]
+vp user list   [--root=data]                  the accounts: handle, public key, when made
+vp user remove [--root=data] HANDLE           take an account out
 vp put    [--root=data] [--expect=HASH] FILE...   store files, print their hashes
 vp verify [--root=data]                          re-hash every object, report damage
 vp probe  FILE                                   codecs and size of an MP4 init segment, as JSON
@@ -94,16 +93,19 @@ Port 0 picks a free port, and the line `vp: serving ROOT at URL` says which.
 `--quiet` drops the line per object request. std/live keeps its state (none
 that lasts) in `ROOT/live.kvlog`.
 
-Accounts and uploads: anyone can sign up at `/register` unless
-`--registration=closed`; `--signups-per-hour` and `--uploads-per-day` are the
-brakes. An account can also be made on the server, with the password on
-stdin (read without echo first):
+Accounts have no passwords. At `/register` you type a name; the browser
+makes an Ed25519 key pair (WebCrypto, kept in IndexedDB, the private half
+never sent) and signs a random challenge, and the account is `name#tag`, the
+tag six base32 characters of the public key's SHA-256. The same name can be
+taken by anyone else; the tag tells them apart. A browser that holds the key
+is signed in on every visit by signing a fresh challenge; the account page
+saves the key as a file, which signs in on another browser. `--registration=closed`
+stops sign-ups; `--signups-per-hour` and `--uploads-per-day` are the brakes,
+and `--lockout-after` refused signatures in `--lockout-s` seconds hold a tab
+or a key (twenty times that, the whole site). The server keeps public keys
+only, in `ROOT/keys.jsonl`.
 
-```bash
-read -rs PW && printf '%s\n' "$PW" | build/vp user add --root=data --name="Display Name" username; unset PW
-```
-
-The account signs in at `/signin` and uploads at `/upload` (up to
+An account uploads at `/upload` (up to
 `--max-upload-mb`, at most 12 because of std/live's 16 MiB message). `vp
 serve` runs each upload through `vp ingest`, one at a time, with the ffmpeg
 and ffprobe it is given (on the mini: `/opt/homebrew/bin/...`). The design,
@@ -136,8 +138,7 @@ until the server is restarted.
 | `src/store.fpr` | the object store (section 4.3) |
 | `src/app.fpr` | the std/live application: model, update, the engine's configuration, the route handlers |
 | `src/pages.fpr` | the index, watch, search, sign-in, sign-up and upload pages, in std/ui and std/media; the messages |
-| `src/accounts.fpr` | accounts, signed-in devices and the brake on guessing, in `ROOT/accounts.jsonl` and `ROOT/signins.jsonl` |
-| `src/pbkdf2.fpr` | HMAC-SHA256 and PBKDF2-HMAC-SHA256 |
+| `src/accounts.fpr` | key accounts in `ROOT/keys.jsonl`: names, tags, challenges, proofs, the brake on refused signatures |
 | `src/ingest.fpr` | `vp ingest`: ffprobe's check, the ladder, the encode, the playlists and the pointer |
 | `src/catalogue.fpr` | the videos, read from their pointers; describe, captions, retire |
 | `src/search.fpr` | words, matching, ranking and snippets (the draft's 11.4) |
@@ -153,9 +154,9 @@ until the server is restarted.
 | `tools/ingest.sol` | makes and publishes the sample video |
 | `tools/check-browser.sol` | runs the browser check against a fresh origin |
 | `tests/*.fpr` | the FP-RISC tests |
-| `tests/lib/` | the ABR rules as a plain function (the oracle) and the cases they are compared on |
+| `tests/lib/` | the ABR rules as a plain function (the oracle) and the cases they are compared on; an Ed25519 signer for the tests |
 | `tests/browser/playback.cjs` | the browser check itself (Playwright) |
-| `tests/browser/upload.cjs` | the browser check of signing in and uploading |
+| `tests/browser/upload.cjs` | the browser check of signing up, signing in with a key file and uploading |
 
 ## Tests
 
@@ -163,7 +164,7 @@ until the server is restarted.
 fpr test tests/*.fpr
 ```
 
-That runs the eleven test files, 457 checks:
+That runs the eleven test files, 438 checks:
 
 - the store;
 - request heads, ranges and every response header, without a socket;
@@ -174,13 +175,15 @@ That runs the eleven test files, 457 checks:
 - the ABR: the page's expression against the rules on 2018 cases, each rule,
   and a replay of six network traces through the expression;
 - the MP4 probe;
-- content: WebVTT, search words, matching, ranking and snippets, tags, the
-  sign-up rules, and describe, captions and retire on a scratch pointer;
-- accounts: the HMAC and PBKDF2 vectors, adding and checking accounts,
-  devices, the brake, video IDs, the ladder, reading ffprobe's answer;
-- an upload end to end: sign in over a WebSocket, send a generated clip,
-  wait for Done, find it in the catalogue; search it, edit it, retire it,
-  and sign up (needs ffmpeg and ffprobe, and builds `build/vp` if it is
+- content: WebVTT, search words, matching, ranking and snippets, tags, and
+  describe, captions and retire on a scratch pointer;
+- accounts: the tests' signer against RFC 8032, names, tags and handles,
+  adding, proving and removing accounts, the brake, video IDs, the ladder,
+  reading ffprobe's answer;
+- an upload end to end: sign up over a WebSocket, answering challenges
+  as the page's script would, send a generated clip, wait for Done, find it
+  in the catalogue; search it, edit it, retire it; sign in again by key,
+  forged and refused signatures, the brake, sign out (needs ffmpeg and ffprobe, and builds `build/vp` if it is
   missing or stale).
 
 ### The browser check

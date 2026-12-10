@@ -4,8 +4,8 @@ profile extbase.
 # and its engine.
 #
 # Every page has the same header: the name of the site (a link to the list),
-# the search box, and on the right the signed-in account's name, Upload and
-# Sign out, or Sign in and Sign up. The pages:
+# the search box, and on the right Upload and the signed-in account's
+# handle (a link to its page), or Sign in and Sign up. The pages:
 #
 #   /                 the latest videos, as a grid of cards
 #   /watch/ID         the video, its title, uploader and plays, its tags and
@@ -15,7 +15,8 @@ profile extbase.
 #   /search?q=WORDS   the videos a search finds (search.fpr), with where each
 #                     matched: a line of its description, or lines of its
 #                     transcript that open the video at that moment
-#   /signin, /register, /upload   the account pages (app.fpr has what they do)
+#   /signin, /register, /upload   the account pages (app.fpr has what they do):
+#                     /signin is the account's page once signed in
 #
 # The look is one dark theme (`look`): video looks best on a dark page.
 #
@@ -27,7 +28,7 @@ Catalogue = use "catalogue".
 Media = use "std/media".
 UI = use "std/ui".
 G = use "std/view".
-B = use "std/browser".
+Keys = use "std/signkey".
 E = use "std/encoding".
 S = use "std/string".
 L = use "std/list".
@@ -80,27 +81,27 @@ searchUrl q = "/search?q={E.url q}".
 # the client's own state: the player record std/media keeps current
 Client = Record { player : Media.Player }.
 
-# what every page holds for the account, the forms and the search box: the
-# device's token (put in the hidden input by std/browser's storage script,
-# from localStorage), the sign-in and sign-up forms, the upload's or the
-# edit's title, description and tags (apart, so a late upload's emptying
-# cannot reach an open edit), and the search box. Mirrored to the
-# server (Live.SyncClientState), except the passwords, which std/live never
-# mirrors as typed: they travel only as a sign-in's or a sign-up's arguments.
-Acct = Record { tok : String, user : String, name : String, pw : String, pw2 : String,
-  title : String, desc : String, tags : String, q : String,
+# what every page holds for the forms and the search box: the name typed at
+# sign-up, the upload's or the edit's title, description and tags (apart, so
+# a late upload's emptying cannot reach an open edit), and the search box.
+# Mirrored to the server (Live.SyncClientState). The account's key is not
+# here: std/signkey keeps it in the browser's IndexedDB.
+Acct = Record { name : String, title : String, desc : String, tags : String, q : String,
   etitle : String, edesc : String, etags : String }.
 acct : Acct .
-acct = { tok = "", user = "", name = "", pw = "", pw2 = "", title = "", desc = "", tags = "", q = "", etitle = "", edesc = "", etags = "" }.
+acct = { name = "", title = "", desc = "", tags = "", q = "", etitle = "", edesc = "", etags = "" }.
 
 # THE APPLICATION'S MESSAGES (app.fpr's update reads them). They are declared
 # here, beside Acct, because a message field cannot be typed with another
 # module's record (README, "Records across modules").
 #   Arrive url                std/live's route
 #   Saw id state              std/media's report of the player's transitions
-#   Mirror acct               the page's account state, every 300 ms when it changed
-#   SignIn user password      the sign-in form; SignOut the header's button
-#   Register password again   the sign-up form (the names come mirrored)
+#   Mirror acct               the page's form state, every 300 ms when it changed
+#   Register name             the sign-up form
+#   SaveKey, SignOut          the account page's buttons (SignOut forgets the browser's key)
+#   KeyFound pub              std/signkey: the page's public key ("" none), when it connects or it changes
+#   KeySigned pub sig         std/signkey: the page's signature of the session's challenge
+#   KeyFailed why             std/signkey: an order the page could not carry out
 #   Find words                the search box's Enter
 #   Picked "name:base64"      the file picker's file (std/view's uploadWith)
 #   Upload title description  the Upload button (the tags come mirrored)
@@ -109,30 +110,30 @@ acct = { tok = "", user = "", name = "", pw = "", pw2 = "", title = "", desc = "
 #   Retire id, ConfirmRetire id, CancelRetire              the uploader's retiring
 # and what only the driver sends (sid 0; a page that sends one is ignored):
 #   Rescan, Scanned raw                  the catalogue read again
-#   Verified sid user name salt token    a sign-in checked ("" name: refused)
-#   Registered sid user name salt token why   a sign-up done ("" why: made)
-#   Resumed sid token user name          a remembered device checked ("" user: not known)
-#   RegisterDue, UploadDue, EditDue      a form's message again (with its sid), once its mirrored fields are in
+#   Proved sid pub handle name why       a challenge's answer checked (accounts.fpr's prove;
+#                                        why: "" signed in, "new" signed up, else refused)
+#   UploadDue, EditDue                   a form's message again (with its sid), once its mirrored fields are in
 #   Stored sid key name bytes why        an upload written to ROOT/tmp ("" why: kept)
 #   Launched key why                     a job's process started ("" why: started)
 #   Poll, Polled key status              a job's status file read
 #   Changed sid id why                   an edit or a retiring written ("" why: done)
-#   Noted why                            a journal append's failure ("" when none)
+#   Noted why                            a failure to log ("" when none)
 Msg = Type (Arrive String | Saw String String | Rescan | Scanned (List (String, String, Int, String))
-  | Mirror Acct | SignIn String String | SignOut | Register String String | Find String
+  | Mirror Acct | Register String | SaveKey | SignOut
+  | KeyFound String | KeySigned String String | KeyFailed String | Find String
   | Picked String | Upload String String | Jump String Int
   | Edit String | SaveEdit String String String | CancelEdit
   | Retire String | ConfirmRetire String | CancelRetire
-  | Verified Int String String String String | Registered Int String String String String String
-  | Resumed Int String String String | RegisterDue Int String String | UploadDue Int String String
+  | Proved Int String String String String | UploadDue Int String String
   | EditDue Int String String String
   | Stored Int Int String Int String | Launched Int String | Poll | Polled Int String
   | Changed Int String String | Noted String).
 
 codec = @Msg.
 
-# the hidden input the storage script fills
-tokenHook = B.Attribute "data-device-token".
+# std/signkey's engine: the key in the database "vp-key", and this
+# application's messages for what the page tells
+keys = Keys.engine "vp-key" codec KeyFound KeySigned KeyFailed.
 
 object : String -> String .
 object h = "/o/{h}".
@@ -175,12 +176,11 @@ formCard kids = UI.vstack { UI.stack | fill = UI.Slim, pad = 0 } [
 
 # ---- the frame ----------------------------------------------------------------------------
 
-# the page around `kids`: the account's client state, the hidden token, the
-# header. `who` is the signed-in display name ("" when nobody is)
+# the page around `kids`: the forms' client state and the header. `who` is
+# the signed-in handle ("" when nobody is)
 frame : String -> List G.Node -> G.Node .
 frame who kids = UI.page look { UI.stack | gap = 0, pad = 0, fill = UI.Wide } [
   UI.vstackWith { UI.stack | gap = 0 } (G.locals @Acct acct) [
-    UI.input { UI.field | kind = UI.HiddenField } [G.bind @Acct.tok, B.mark tokenHook ""],
     header who,
     UI.vstackWith { UI.stack | gap = 5, pad = 5, vary = [UI.OnNarrow [UI.PadOf 3, UI.GapOf 4]] } [column] kids]].
 
@@ -202,8 +202,7 @@ header who = UI.hstackWith { UI.stack | gap = 4, pad = 3, align = UI.Center, var
       UI.linkBox { UI.stack | pad = 0 } "/register" [UI.button { UI.btn | kind = UI.Primary } Nil "Sign up"]]
     else [
       UI.linkBox { UI.stack | pad = 0 } "/upload" [UI.button { UI.btn | kind = UI.Primary } Nil "Upload"],
-      UI.text { UI.txt | tone = UI.Muted, wrap = False } who,
-      UI.button { UI.btn | kind = UI.Quiet } [G.send codec SignOut] "Sign out"])].
+      UI.link { UI.txt | tone = UI.Muted, wrap = False } "/signin" who])].
 
 heading : String -> G.Node .
 heading t = UI.label { UI.txt | size = UI.Title } t.
@@ -373,44 +372,49 @@ hit id h =
 
 # ---- signing in and up -----------------------------------------------------------------------
 
-# `notice`: what the last attempt came to ("" before any)
+# /signin: signed out, how a key signs in and the key-file input; signed in,
+# the account's page. `notice`: what the last attempt came to ("" before any)
 signin : String -> String -> Bool -> G.Node .
 signin who notice registration =
   if who != "" then frame who [formCard [
-    heading "Signed in",
+    heading "Your account",
     UI.text UI.txt "You are signed in as {who}.",
-    UI.link { UI.txt | tone = UI.Accent } "/upload" "Upload a video"]]
+    UI.text { UI.txt | tone = UI.Muted }
+      "Your key is kept in this browser. Save the key file to sign in on another browser, or here again if this browser's data is cleared: there is no other way back into the account.",
+    UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
+      UI.button { UI.btn | kind = UI.Primary } [G.send codec SaveKey] "Save the key file",
+      UI.link { UI.txt | tone = UI.Accent } "/upload" "Upload a video"],
+    UI.text { UI.txt | tone = UI.Warning, hideEmpty = True } notice,
+    UI.rule Unit,
+    UI.text { UI.txt | size = UI.Caption, tone = UI.Muted } "Signing out forgets this browser's key: save the key file first.",
+    UI.hstack UI.stack [UI.button { UI.btn | kind = UI.Destructive } [G.send codec SignOut] "Sign out and forget the key"]]]
   else frame "" [formCard [
     heading "Sign in",
-    UI.labelled "Username" (UI.input { UI.field | suggest = "username", caps = False, spell = False } [G.bind @Acct.user]),
-    UI.labelled "Password" (UI.input { UI.field | kind = UI.Password, suggest = "current-password" }
-      [G.bind @Acct.pw, G.enterWith2 codec SignIn @Acct.user @Acct.pw]),
-    UI.button { UI.btn | kind = UI.Primary, tall = True } [G.sendWith2 codec SignIn @Acct.user @Acct.pw] "Sign in",
+    UI.text { UI.txt | tone = UI.Muted }
+      "There are no passwords here. A browser that holds your key signs you in by itself. To sign in on this browser with an account made elsewhere, choose its key file.",
+    UI.labelled "Key file" (UI.input UI.field (G.Att "aria-label" "Key file" :: Keys.importing)),
     UI.text { UI.txt | tone = UI.Warning, hideEmpty = True } notice,
     (if registration then UI.hstack { UI.stack | gap = 2 } [UI.label { UI.txt | tone = UI.Muted } "New here?",
        UI.link { UI.txt | tone = UI.Accent } "/register" "Make an account"]
-     else UI.label { UI.txt | tone = UI.Muted } "Accounts are made on the server.")]].
+     else UI.label { UI.txt | tone = UI.Muted } "Sign-up is closed on this site.")]].
 
-register : String -> String -> Bool -> Int -> G.Node .
-register who notice open minPassword =
+register : String -> String -> Bool -> G.Node .
+register who notice open =
   if who != "" then frame who [formCard [
     heading "You have an account",
     UI.text UI.txt "You are signed in as {who}.",
     UI.link { UI.txt | tone = UI.Accent } "/upload" "Upload a video"]]
   else if not open then frame "" [formCard [
     heading "Sign up",
-    UI.label UI.txt "Sign-up is closed on this site: accounts are made on the server.",
+    UI.label UI.txt "Sign-up is closed on this site.",
     UI.link { UI.txt | tone = UI.Accent } "/signin" "Sign in"]]
   else frame "" [formCard [
     heading "Make an account",
-    UI.label { UI.txt | tone = UI.Muted } "An account lets you upload videos and edit their details.",
-    UI.labelled "Username" (UI.input { UI.field | suggest = "username", caps = False, spell = False,
-      placeholder = "3 to 32 lower-case letters, digits, . _ -" } [G.bind @Acct.user]),
-    UI.labelled "Display name" (UI.input { UI.field | suggest = "nickname", placeholder = "shown on your videos" } [G.bind @Acct.name]),
-    UI.labelled "Password" (UI.input { UI.field | kind = UI.Password, suggest = "new-password", placeholder = "at least {minPassword} characters" } [G.bind @Acct.pw]),
-    UI.labelled "Password again" (UI.input { UI.field | kind = UI.Password, suggest = "new-password" }
-      [G.bind @Acct.pw2, G.enterWith2 codec Register @Acct.pw @Acct.pw2]),
-    UI.button { UI.btn | kind = UI.Primary, tall = True } [G.sendWith2 codec Register @Acct.pw @Acct.pw2] "Make the account",
+    UI.label { UI.txt | tone = UI.Muted } "Type a name. Your browser makes a key for the account and keeps it: there is no password.",
+    UI.labelled "Name" (UI.input { UI.field | suggest = "off", caps = False, spell = False,
+      placeholder = "3 to 24 lower-case letters, digits and -" } [G.bind @Acct.name, G.enterWith codec Register @Acct.name]),
+    UI.text { UI.txt | size = UI.Caption, tone = UI.Muted } "You will be name#tag, the tag made from your key, so a name can be used by more than one account.",
+    UI.button { UI.btn | kind = UI.Primary, tall = True } [G.sendWith codec Register @Acct.name] "Make the account",
     UI.text { UI.txt | tone = UI.Warning, hideEmpty = True } notice,
     UI.hstack { UI.stack | gap = 2 } [UI.label { UI.txt | tone = UI.Muted } "Have an account?",
       UI.link { UI.txt | tone = UI.Accent } "/signin" "Sign in"]]].
@@ -440,6 +444,10 @@ uploadPage who maxMb note jobs =
           UI.button { UI.btn | kind = UI.Primary, tall = True } [G.sendWith2 codec Upload @Acct.title @Acct.desc] "Publish",
           UI.text { UI.txt | tone = UI.Muted } note]]],
       UI.vstackWith { UI.stack | gap = 3 } [G.utilities [G.Width (G.Px 380), G.FlexShrink 0], G.narrow [G.Width (G.Pct 100)]] (
+        UI.card { UI.panel | gap = 2, pad = 3 } [
+          UI.label { UI.txt | size = UI.Strong } "Your key",
+          UI.text { UI.txt | size = UI.Caption, tone = UI.Muted } "It lives in this browser. Save the key file to keep the account if this browser's data is lost.",
+          UI.hstack UI.stack [UI.button UI.btn [G.send codec SaveKey] "Save the key file"]] ::
         UI.label { UI.txt | size = UI.Overline, tone = UI.Muted } "Your uploads" ::
         (if jobs == Nil then [UI.label { UI.txt | tone = UI.Faint } "Nothing yet. One video is processed at a time; the others wait their turn, and each gets a transcript after."]
          else L.map jobRow (L.reverse jobs)))]].
@@ -460,11 +468,6 @@ jobText kind state detail ahead =
   if state == "done" then (if kind == "transcribe" then "ready" else "published")
   else if state == "failed" or state == "processing" then detail
   else if ahead == 0 then "next" else "{ahead} ahead of it".
-
-# what the server puts in a page's account state: the device's token after a
-# sign-in ("" after a sign-out), the password fields emptied
-remember : String -> List (String, String) .
-remember token = [G.assign @Acct.tok token, G.assign @Acct.pw "", G.assign @Acct.pw2 ""].
 
 # the upload form emptied
 details3 : String -> String -> String -> List (String, String) .

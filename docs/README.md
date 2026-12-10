@@ -18,3 +18,4 @@ when it changes.
 - [Milestone 2: milestone 1 on std/live](2026-12-10-MILESTONE-2-ON-STD-LIVE.md) — the port to std/live, std/ui and std/media with no hand-written web code: what changed and was deleted, checks and numbers.
 - [Accounts and uploads](2026-12-10-ACCOUNTS-AND-UPLOADS.md) — accounts made with `vp user`, `/signin`, `/upload` and `vp ingest`: design, threat model, flags, limits (std/live's 16 MiB message caps uploads at 12 MB), checks, what is not done.
 - [Sign-up, content search and transcripts](2026-12-11-SIGN-UP-SEARCH-AND-TRANSCRIPTS.md) — `/register` with its brakes, descriptions, tags, editing and retiring, search, whisper.cpp transcripts and the transcript panel, the new look, thumbnails and page weight; what of the draft is built and what is not.
+- [Key accounts](2026-12-11-KEY-ACCOUNTS.md) — accounts as `name#tag` from an Ed25519 key the browser makes and keeps; sign-in by signing a challenge; the key file; the brake; what was removed.

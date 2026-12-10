@@ -15,33 +15,36 @@ profile extbase.
 #
 # THE MODEL is the catalogue (read from the pointers at start and every
 # `rescanMs` after, so a new video shows up without a restart) and its search
-# index (search.fpr, rebuilt with it), what each
-# session is looking at and who it is signed in as, how many sessions have
-# played each video (in memory), the signed-in devices (folded from
-# ROOT/signins.jsonl at start, appended to in the turn that signs one in or
-# out), the failed sign-ins of the last `lockout-s` seconds, the sign-ups of
-# the last hour, and the jobs (uploads and transcripts).
+# index (search.fpr, rebuilt with it), what each session is looking at and who
+# it is signed in as, how many sessions have played each video (in memory),
+# the refused signatures of the last `lockout-s` seconds, the sign-ups of the
+# last hour, and the jobs (uploads and transcripts).
 #
-# SIGNING IN (accounts.fpr has the formats and the brake). The form's
-# SignIn is checked off the register's turn (Live.Run): the accounts file is
-# read again and PBKDF2 run there, so a slow hash stalls nobody else. The
-# answer (Verified) comes back as a driver message and is accepted from sid 0
-# only, like every answer below: a page that sent one itself is ignored. A
-# success writes the device's line to the journal in the turn, then hands the
-# page its token (Live.setClient), which std/browser's storage script keeps in
-# localStorage; a page that opens with a token mirrors it (Mirror) and is
-# signed in by it (Resumed), so staying signed in survives a reload.
+# ACCOUNTS ARE KEYS (accounts.fpr has the handles, the file and the brake).
+# std/signkey keeps an Ed25519 key in the browser's IndexedDB and tells the
+# session the page's public key when the page connects (KeyFound). A key the
+# session is not signed in with gets a challenge: 32 random bytes, sent with
+# Live.Emit, spent by the first answer. The page signs it (KeySigned) and the
+# signature is checked off the register's turn (Live.Run: a check costs about
+# 80 ms), against ROOT/keys.jsonl read again; the answer (Proved) comes back as
+# a driver message, accepted from sid 0 only, like every answer below. So a
+# browser that holds a key is signed in on every page it opens, with nothing
+# typed. A refused signature counts against the session, the key and the
+# site (the brake).
 #
-# SIGNING UP (/register, when --registration=open). The form's names come
-# mirrored and its passwords as the message's arguments. Because the mirror
-# runs every 300 ms, a form's message is acted on `dueMs` later (Due), when
-# the fields typed just before the press have arrived; the same holds for
-# Upload's tags and an edit's tags. The account is made off the turn
-# (accounts.fpr's add: the file read again, the name checked, PBKDF2) and the
-# new account is signed in as a sign-in would be. Brakes: a username being
-# made is reserved until its answer comes; at most `signups-per-hour` accounts
-# are made in any hour, site-wide; each account may start `uploads-per-day`
-# uploads in any 24 hours (counted in memory, so a restart forgets them).
+# SIGNING UP (/register, when --registration=open) is a name: the browser makes
+# a key (or uses the one it holds), signs a challenge, and the account
+# NAME#TAG is made when the signature is checked, so no account is made for a
+# key that was not shown to be held. At most `signups-per-hour` accounts are
+# made in any hour, site-wide; each account may start `uploads-per-day`
+# uploads in any 24 hours (counted in memory, so a restart forgets them). The
+# account page (/signin, signed in) saves the key file; signing out forgets the
+# browser's key. A key file chosen on /signin restores a key (std/signkey
+# checks it), and the page then signs in with it as above.
+#
+# FORMS. Because the mirror runs every 300 ms, Upload and an edit are acted on
+# `dueMs` later (Due), when the fields typed just before the press have
+# arrived.
 #
 # SEARCH (search.fpr). The search box's Enter moves the page to
 # /search?q=WORDS; on that page the results follow the box as it is typed
@@ -73,9 +76,8 @@ profile extbase.
 Live = use "std/live".
 G = use "std/view".
 UI = use "std/ui".
-B = use "std/browser".
+Keys = use "std/signkey".
 LJ = use "std/livejs".
-JN = use "std/journal".
 Media = use "std/media".
 Clock = use "std/clock".
 F = use "std/file".
@@ -102,15 +104,17 @@ uploadCeiling = (16777216 - 4096) / 4 * 3.
 
 # what a session shows and who it is: its page, whether it has counted a play
 # there, the player's last state and a seek waiting for it to begin (-1:
-# none); the account (username and display name, "" when signed out), the
-# token it holds or last tried, the account pages' notice and whether a check
-# is under way; the file it has sent and not yet published (key 0: none);
-# the fields its page mirrors (the forms' names, description and tags, the
-# search box); the video whose details it is editing or retiring
+# none); the account (its handle, twice: as the account and as the name shown;
+# "" when signed out), the page's public key ("" none), the challenge out
+# ("" none), the name being signed up ("" none), the account pages' notice,
+# whether it is kept across the next move (carry) and whether a key or a
+# check is under way; the file it has sent and not yet
+# published (key 0: none); the fields its page mirrors (the sign-up name, the
+# tags, the search box); the video whose details it is editing or retiring
 Seen = Record { page : Pages.Page, counted : Bool, state : String, seek : Int,
-  user : String, name : String, tried : String, notice : String, pending : Bool,
+  user : String, name : String, key : String, challenge : String, registering : String, notice : String, carry : Bool, pending : Bool,
   staged : Int, stagedName : String, note : String,
-  fUser : String, fName : String, fTags : String, fETags : String, q : String, editing : String, retiring : String }.
+  fName : String, fTags : String, fETags : String, q : String, editing : String, retiring : String }.
 
 # a job: its key (its files are ROOT/tmp/upload-KEY.*), its kind ("ingest" or
 # "transcribe"), whose, the title, video ID, description and tags, the state
@@ -128,8 +132,8 @@ dueMs = 450.
 
 fresh : Seen .
 fresh = { page = Pages.Index, counted = False, state = "", seek = 0 - 1,
-  user = "", name = "", tried = "", notice = "", pending = False, staged = 0, stagedName = "", note = "",
-  fUser = "", fName = "", fTags = "", fETags = "", q = "", editing = "", retiring = "" }.
+  user = "", name = "", key = "", challenge = "", registering = "", notice = "", carry = False, pending = False, staged = 0, stagedName = "", note = "",
+  fName = "", fTags = "", fETags = "", q = "", editing = "", retiring = "" }.
 
 seenOf sid m = case L.find (fn e -> case e of (s, _) -> s == sid) m.sessions of
     O.Some (_, v) -> v
@@ -188,7 +192,7 @@ arrive sid url m =
   v = seenOf sid m;
   page = Pages.pageAt url;
   v2 = { v | page = page, counted = False, state = "", seek = (case page of Pages.Watch _ -> Pages.startOf url | _ -> 0 - 1),
-    editing = "", retiring = "", notice = (if v.pending then v.notice else ""),
+    editing = "", retiring = "", notice = (if v.pending or v.carry then v.notice else ""), carry = False,
     note = (case page of Pages.UploadPage -> v.note | _ -> v.note) };
   case page of
     Pages.Search q -> (put sid { v2 | q = q } m, [Live.setClient sid (Pages.searchBox q)])
@@ -197,114 +201,115 @@ arrive sid url m =
 # the search box's Enter
 find sid q m = (m, [Live.Visit sid (Pages.searchUrl (S.trim q))]).
 
-# ---- signing in ----------------------------------------------------------------------------
+# ---- keys, signing in and up -------------------------------------------------------------------
 
 brakeOf cfg = { limit = cfg.lockoutAfter, window = cfg.lockoutS }.
 
-signIn cfg sid user0 password m =
-  user = S.toLower (S.trim user0);
+# the page's key, as std/signkey tells it when the page connects and after
+# any change. A key the session is not signed in with gets a challenge; no key
+# (forgotten, or another browser's data) signs the session out
+found cfg sid pub0 m =
   v = seenOf sid m;
+  pub = if Keys.validPublic pub0 then pub0 else "";
+  if pub == "" then
+    (put sid { v | key = "", challenge = "", user = "", name = "", staged = 0, stagedName = "", editing = "", retiring = "",
+       pending = v.registering != "" and v.pending } m,
+     (if v.staged > 0 then [cleanUp cfg.root v.staged] else Nil))
+  else if v.user != "" and pub == v.key then (m, Nil)
+  else challenge cfg sid { v | key = pub, user = "", name = "" } m.
+
+# a challenge for the session's key, unless one is out or the brake holds
+challenge cfg sid v m =
   now = Clock.now Unit;
-  b = brakeOf cfg;
-  wait = (case (Accounts.waitFor b now m.fails "user:{user}", Accounts.waitFor b now m.fails "tab:{sid}") of (a, c) -> if a > c then a else c);
-  if v.user != "" or v.pending then (m, Nil)
-  else if wait > 0 then (put sid { v | notice = "Too many failed sign-ins: try again in {Accounts.waitText wait}." } m, Nil)
-  else (put sid { v | pending = True, notice = "Checking..." } m,
-    [Live.Run (fn u -> verify cfg sid user password)]).
+  wait = Accounts.held (brakeOf cfg) now m.fails sid v.key;
+  if v.challenge != "" then (put sid v m, Nil)
+  else if wait > 0 then (put sid { v | pending = False, registering = "",
+    notice = "Too many refused signatures: try again in {Accounts.waitText wait}." } m, Nil)
+  else case Accounts.randomHex 32 of
+    Err why -> (put sid { v | pending = False, notice = "No challenge could be made: {why}" } m, Nil)
+  | Ok nonce ->
+      c = Accounts.challengeOf nonce;
+      (put sid { v | challenge = c, pending = True } m, [Live.Emit sid "signkey" (Keys.order (Keys.Sign c))]).
 
-# the check, off the turn: Verified with the account's name, salt and a new token, or with ""
-verify cfg sid user password = case Accounts.load cfg.root of
-    Err why -> Pages.Verified sid user "" "" ""
-  | Ok accounts -> (case Accounts.verify accounts user password cfg.iterations of
-      O.None -> Pages.Verified sid user "" "" ""
-    | O.Some a -> (case Accounts.randomHex 32 of
-        Ok token -> Pages.Verified sid user a.name a.salt token
-      | Err _ -> Pages.Verified sid user "" "" "")).
-
-verified cfg sid user name salt token m =
+# the page's answer: checked off the turn (a signature costs about 80 ms),
+# against the challenge it was sent, which is spent whatever the answer
+signed cfg sid pub sig m =
   v = seenOf sid m;
-  now = Clock.now Unit;
-  if name == "" then
-    (put sid { v | pending = False, notice = "Wrong username or password." } { m | fails = Accounts.fail (brakeOf cfg) now user sid m.fails }, Nil)
-  else signedIn sid user name salt token v.page m.
+  c = v.challenge;
+  registering = v.registering;
+  if c == "" or pub != v.key then (m, Nil)
+  else (put sid { v | challenge = "" } m, [Live.Run (fn u -> (case Accounts.prove cfg.root pub c sig registering (Clock.now Unit) of
+      Ok (a, made) -> Pages.Proved sid pub a.handle a.name (if made then "new" else "")
+    | Err why -> Pages.Proved sid pub "" "" why))]).
 
-# a device signed in: its line in the journal, its token in the page; from the
-# account pages, on to /upload
-signedIn sid user name salt token page m =
-  v = seenOf sid m;
-  device = { token = Accounts.tokenHash token, username = user, salt = salt, at = Clock.now Unit };
-  (put sid { v | pending = False, notice = "", user = user, name = name, tried = token } { m | devices = device :: m.devices },
-   L.append [Live.Append m.journal [Accounts.inLine device] journaled, Live.setClient sid (Pages.remember token)]
-     (case page of Pages.SignInPage -> [Live.Visit sid "/upload"] | Pages.RegisterPage -> [Live.Visit sid "/upload"] | _ -> Nil)).
-
-journaled r = case r of Ok _ -> Pages.Noted "" | Err why -> Pages.Noted "the sign-in journal: {why}".
-
-# the page's mirrored fields; a page that is signed out but holds a token it
-# has not tried yet is checked against the devices, off the turn
-mirror cfg sid c m =
+# the answer checked
+proved cfg sid pub handle name why m =
   v0 = seenOf sid m;
-  v = { v0 | fUser = c.user, fName = c.name, fTags = c.tags, fETags = c.etags, q = (case v0.page of Pages.Search _ -> c.q | _ -> v0.q) };
-  if v.user != "" or c.tok == "" or c.tok == v.tried then (put sid v m, Nil)
+  v = { v0 | pending = False };
+  now = Clock.now Unit;
+  if pub != v.key then (put sid v m, Nil)
+  else if why == "" or why == "new" then
+    signed2 = { v | user = handle, name = handle, registering = "", carry = why == "new",
+      notice = (if why == "new" then "Your account is made. Save your key file: it is the only way back into the account if this browser's data is lost." else "") };
+    m2 = (if why == "new" then { m | signups = now :: recentSignups now m } else m);
+    (put sid signed2 m2, L.concat [
+      # a sign-up moves to the account page; signing in stays where it is
+      (case v.page of Pages.RegisterPage -> [Live.Visit sid "/signin"] | _ -> Nil),
+      (if why == "new" then [Live.Run (fn u -> _ = Sys.stderr "vp: {handle} signed up\n"; Pages.Noted "")] else Nil)])
+  else if why == "bad" then
+    (put sid { v | registering = "", notice = "The browser's signature was refused." } { m | fails = Accounts.fail (brakeOf cfg) now sid pub m.fails }, Nil)
+  else if why == "none" then
+    (put sid { v | notice = "This browser holds a key with no account here. Make an account with it, or choose your key file." } m, Nil)
   else
-    devices = m.devices;
-    now = Clock.now Unit;
-    (put sid { v | tried = c.tok } m, [Live.Run (fn u -> (case Accounts.load cfg.root of
-        Err _ -> Pages.Resumed sid c.tok "" ""
-      | Ok accounts -> (case Accounts.resume devices accounts cfg.signinDays now c.tok of
-          O.Some a -> Pages.Resumed sid c.tok a.username a.name
-        | O.None -> Pages.Resumed sid c.tok "" "")))]).
+    (put sid { v | registering = "", notice = (if S.startsWith "the handle" why then "{why}: press Make the account again for a new key."
+       else "The account could not be made: {why}") } m, Nil).
 
-resumed sid token user name m =
+# what std/signkey's page could not do, in words
+keyFailed sid why m =
   v = seenOf sid m;
-  if v.tried != token or v.user != "" then (m, Nil)
-  else if user == "" then (m, [Live.setClient sid (Pages.remember "")])
-  else (put sid { v | user = user, name = name } m, Nil).
+  words = (if why == "unsupported" then "This browser cannot keep a key: it needs Ed25519 in WebCrypto (a current Chrome, Edge, Firefox or Safari) and a secure page (https)."
+    else if why == "no key" then "This browser holds no key."
+    else "The browser said: {why}");
+  (put sid { v | pending = False, registering = "", challenge = "", notice = words } m, Nil).
 
+saveKey sid m =
+  v = seenOf sid m;
+  if v.user == "" then (m, Nil)
+  else (m, [Live.Emit sid "signkey" (Keys.order (Keys.Save v.user "{Accounts.fileSafe v.user}.vpkey.json"))]).
+
+# signing out forgets the browser's key (the page then tells KeyFound "")
 signOut sid m =
   v = seenOf sid m;
   if v.user == "" then (m, Nil)
-  else
-    h = Accounts.tokenHash v.tried;
-    (put sid { v | user = "", name = "", tried = "", staged = 0, stagedName = "", note = "", editing = "", retiring = "" }
-       { m | devices = L.filter (fn d -> d.token != h) m.devices },
-     L.append [Live.Append m.journal [Accounts.outLine h (Clock.now Unit)] journaled, Live.setClient sid (Pages.remember "")]
-       (case v.page of Pages.UploadPage -> [Live.Visit sid "/"] | _ -> Nil)).
+  else (put sid { v | notice = "" } m, L.append [Live.Emit sid "signkey" (Keys.order Keys.Forget)]
+    (case v.page of Pages.UploadPage -> [Live.Visit sid "/"] | _ -> Nil)).
 
-# ---- signing up ----------------------------------------------------------------------------
+# the page's mirrored fields
+mirror sid c m =
+  v = seenOf sid m;
+  (put sid { v | fName = c.name, fTags = c.tags, fETags = c.etags, q = (case v.page of Pages.Search _ -> c.q | _ -> v.q) } m, Nil).
 
 # the sign-ups inside the last hour
 recentSignups now m = L.filter (fn t -> t > now - 3600) m.signups.
 
-register cfg sid password again m =
+# the sign-up form: the browser makes a key (or uses the one it holds), signs
+# the challenge, and the account is made when the signature is checked
+register cfg sid name0 m =
   v = seenOf sid m;
-  user = S.toLower (S.trim v.fUser);
-  name = S.trim v.fName;
+  name = S.toLower (S.trim name0);
   now = Clock.now Unit;
   recent = recentSignups now m;
-  problem = Accounts.signupProblem cfg.minPassword user name password again;
+  problem = Accounts.nameProblem name;
   if v.user != "" or v.pending then (m, Nil)
   else if not cfg.registration then (put sid { v | notice = "Sign-up is closed on this site." } m, Nil)
   else if problem != "" then (put sid { v | notice = problem } m, Nil)
-  else if L.member user m.reserved then (put sid { v | notice = "That username is taken." } m, Nil)
   else if L.length recent >= cfg.signupsPerHour then
     wait = (L.fold (fn a t -> if t < a then t else a) now recent) + 3600 - now;
     (put sid { v | notice = "Many accounts were made in the last hour: try again in {Accounts.waitText wait}." } m, Nil)
-  else (put sid { v | pending = True, notice = "Making the account..." } { m | reserved = user :: m.reserved },
-    [Live.Run (fn u -> (case Accounts.add cfg.root user name password cfg.iterations now of
-        Err why -> Pages.Registered sid user "" "" "" why
-      | Ok a -> (case Accounts.randomHex 32 of
-          Ok token -> Pages.Registered sid user a.name a.salt token ""
-        | Err why -> Pages.Registered sid user "" "" "" why)))]).
-
-registered cfg sid user name salt token why m =
-  v = seenOf sid m;
-  m2 = { m | reserved = L.filter (fn r -> r != user) m.reserved };
-  if why != "" then
-    (put sid { v | pending = False,
-       notice = (if S.startsWith "there is already an account" why then "That username is taken." else "The account could not be made: {why}") } m2, Nil)
-  else
-    (m3, cmds) = signedIn sid user name salt token v.page { m2 | signups = Clock.now Unit :: recentSignups (Clock.now Unit) m2 };
-    (m3, L.append cmds [Live.Run (fn u -> _ = Sys.stderr "vp: {user} signed up\n"; Pages.Noted "")]).
+  else if v.key != "" and v.notice != "" and S.startsWith "the handle" v.notice then
+    (put sid { v | registering = name, pending = True, key = "", notice = "Making a new key..." } m, [Live.Emit sid "signkey" (Keys.order Keys.Create)])
+  else if v.key != "" then challenge cfg sid { v | registering = name, notice = "Making the account..." } m
+  else (put sid { v | registering = name, pending = True, notice = "Making your key..." } m, [Live.Emit sid "signkey" (Keys.order Keys.Create)]).
 
 # ---- uploading -------------------------------------------------------------------------------
 
@@ -363,7 +368,7 @@ upload cfg sid title0 desc0 m =
   if v.user == "" then (m, Nil)
   else if v.staged == 0 then (put sid { v | note = "Choose a file first." } m, Nil)
   else if title == "" then (put sid { v | note = "Give the video a title." } m, Nil)
-  else if not (Accounts.validName title) then (put sid { v | note = "A title cannot hold control characters." } m, Nil)
+  else if not (Accounts.validText title) then (put sid { v | note = "A title cannot hold control characters." } m, Nil)
   else if uploadsToday v.user now m >= cfg.uploadsPerDay then
     (put sid { v | note = "An account may upload {cfg.uploadsPerDay} videos a day: try again tomorrow." } m, Nil)
   else case Ingest.tagsOf v.fTags of
@@ -460,7 +465,7 @@ saveEdit cfg sid id title0 desc0 m =
     O.None -> (m, Nil)
   | O.Some _ ->
       if title == "" then (put sid { v | notice = "Give the video a title." } m, Nil)
-      else if not (Accounts.validName title) then (put sid { v | notice = "A title cannot hold control characters." } m, Nil)
+      else if not (Accounts.validText title) then (put sid { v | notice = "A title cannot hold control characters." } m, Nil)
       else case Ingest.tagsOf v.fETags of
         Err why -> (put sid { v | notice = why } m, Nil)
       | Ok tags -> (put sid { v | notice = "Saving..." } m,
@@ -500,11 +505,14 @@ update cfg ev m = case ev of
 message cfg sid msg m = case msg of
     Pages.Arrive url -> arrive sid url m
   | Pages.Saw id state -> heard sid id state m
-  | Pages.Mirror c -> mirror cfg sid c m
-  | Pages.SignIn user password -> signIn cfg sid user password m
+  | Pages.Mirror c -> mirror sid c m
+  | Pages.Register name -> register cfg sid name m
+  | Pages.KeyFound pub -> found cfg sid pub m
+  | Pages.KeySigned pub sig -> signed cfg sid pub sig m
+  | Pages.KeyFailed why -> keyFailed sid why m
+  | Pages.SaveKey -> saveKey sid m
   | Pages.SignOut -> signOut sid m
   | Pages.Find q -> find sid q m
-  | Pages.Register a b -> (m, [Live.After dueMs (Pages.RegisterDue sid a b)])
   | Pages.Picked file -> picked cfg sid file m
   | Pages.Upload a b -> (m, [Live.After dueMs (Pages.UploadDue sid a b)])
   | Pages.Jump id ms -> jump sid id ms m
@@ -519,12 +527,9 @@ message cfg sid msg m = case msg of
 driver cfg msg m = case msg of
     Pages.Rescan -> (m, [rescan cfg])
   | Pages.Scanned raw -> startNext cfg (withVideos raw m)
-  | Pages.RegisterDue s password again -> register cfg s password again m
   | Pages.UploadDue s title desc -> upload cfg s title desc m
   | Pages.EditDue s id title desc -> saveEdit cfg s id title desc m
-  | Pages.Verified s user name salt token -> verified cfg s user name salt token m
-  | Pages.Registered s user name salt token why -> registered cfg s user name salt token why m
-  | Pages.Resumed s token user name -> resumed s token user name m
+  | Pages.Proved s pub handle name why -> proved cfg s pub handle name why m
   | Pages.Stored s key name bytes why -> stored cfg s key name bytes why m
   | Pages.Launched key why -> launched cfg key why m
   | Pages.Poll -> poll cfg m
@@ -555,7 +560,7 @@ project cfg sid m =
     found = (case v.page of
         Pages.Search _ -> L.filterMap (fn f -> case Catalogue.find f.id m.videos of O.Some e -> O.Some (f, e) | O.None -> O.None) (Search.find v.q m.docs)
       | _ -> Nil),
-    q = v.q, registration = cfg.registration, minPassword = cfg.minPassword }.
+    q = v.q, registration = cfg.registration }.
 
 titleOf p = case p.page of
     Pages.Index -> "Videos"
@@ -573,7 +578,7 @@ tree engine most p = case p.page of
       | O.None -> Pages.missing p.who "There is no video called \"{id}\". It may have been retired.")
   | Pages.Search _ -> Pages.search p.who p.q p.found p.plays
   | Pages.SignInPage -> Pages.signin p.who p.notice p.registration
-  | Pages.RegisterPage -> Pages.register p.who p.notice p.registration p.minPassword
+  | Pages.RegisterPage -> Pages.register p.who p.notice p.registration
   | Pages.UploadPage -> Pages.uploadPage p.who p.maxMb p.note p.jobs
   | Pages.Missing path -> Pages.missing p.who "Nothing is at {path}.".
 
@@ -593,8 +598,8 @@ backlog cfg videos m = L.fold (fn acc v -> if v.transcript == "" then queueTrans
 # returns while it serves.
 run : { root : String, host : String, port : Int, quiet : Bool, state : String,
         ffmpeg : String, ffprobe : String, vp : String, maxUpload : Int, ingestLimitS : Int,
-        iterations : Int, lockoutAfter : Int, lockoutS : Int, signinDays : Int,
-        registration : Bool, signupsPerHour : Int, minPassword : Int, uploadsPerDay : Int,
+        lockoutAfter : Int, lockoutS : Int,
+        registration : Bool, signupsPerHour : Int, uploadsPerDay : Int,
         whisper : String, whisperModel : String, vadModel : String, ready : Int -> Unit } -> Unit .
 run s =
   # thumbnails for the videos ingested before they were made
@@ -610,15 +615,14 @@ run s =
   objects = Serve.handler cfg;
   # uploads are kept in ROOT/tmp until their ingest is done
   madeTmp = F.create (P.join s.root "tmp");
-  case (madeTmp, JN.open (Accounts.signinsPath s.root)) of
-    (Err why, _) -> Sys.stderr "vp serve: {P.join s.root "tmp"}: {why}\n"
-  | (_, Err why) -> Sys.stderr "vp serve: {why}\n"
-  | (_, Ok opened) ->
-      init0 = withVideos raw { videos = Nil, docs = Nil, sessions = Nil, plays = Nil, devices = Accounts.devicesOf opened.lines,
-                   fails = Nil, signups = Nil, reserved = Nil, jobs = Nil, nextKey = Clock.now Unit * 1000, journal = opened.journal };
+  case madeTmp of
+    Err why -> Sys.stderr "vp serve: {P.join s.root "tmp"}: {why}\n"
+  | Ok _ ->
+      init0 = withVideos raw { videos = Nil, docs = Nil, sessions = Nil, plays = Nil,
+                   fails = Nil, signups = Nil, jobs = Nil, nextKey = Clock.now Unit * 1000 };
       _ = Live.serveRouted
         { Live.routedDefaults | address = s.host, port = s.port, store = s.state, title = "Videos", journal = False,
-          script = strJoin "" [LJ.src Unit, Media.script engine, B.storage "vp-device" "tok" Pages.tokenHook], body = UI.body, ready = s.ready,
+          script = strJoin "" [LJ.src Unit, Media.script engine, Keys.script Pages.keys], body = UI.body, ready = s.ready,
           handlers = [("/o/", objects), ("/v/", objects), ("/health", objects)] }
         { init = backlog s videos init0,
           update = update s, fields = Nil, codec = codec,

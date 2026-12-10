@@ -9,9 +9,8 @@ profile extbase.
 #             [--ffmpeg=P] [--ffprobe=P] FILE
 #   vp transcribe [--root=data] --whisper=PROG --model=FILE [--vad-model=FILE] [--ffmpeg=P] [--force] ID...
 #   vp thumbs [--root=data] [--ffmpeg=P] [ID...]   320-pixel list thumbnails (serve makes missing ones too)
-#   vp user add    [--root=data] [--iterations=N] --name="Display Name" USERNAME   password on stdin
-#   vp user passwd [--root=data] [--iterations=N] USERNAME                         password on stdin
-#   vp user list   [--root=data]
+#   vp user list   [--root=data]              the accounts: handle, public key, when made
+#   vp user remove [--root=data] HANDLE       take an account out (accounts are made in the browser)
 #
 # Options are --name=value (a flag is --name); "--" ends them. An option a
 # command does not know is refused, never ignored.
@@ -41,8 +40,8 @@ Transcribe = use "transcribe".
 usage = strJoin "\n" [
   "usage: vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--quiet]",
   "                 [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--max-upload-mb=12] [--ingest-limit-s=1800]",
-  "                 [--hash-iterations=600000] [--lockout-after=5] [--lockout-s=900] [--signin-days=30]",
-  "                 [--registration=open|closed] [--signups-per-hour=20] [--min-password=10] [--uploads-per-day=20]",
+  "                 [--lockout-after=5] [--lockout-s=900]",
+  "                 [--registration=open|closed] [--signups-per-hour=20] [--uploads-per-day=20]",
   "                 [--whisper=whisper-cli --whisper-model=FILE [--vad-model=FILE]]",
   "       vp put    [--root=data] [--expect=HASH] FILE...",
   "       vp verify [--root=data]",
@@ -51,9 +50,8 @@ usage = strJoin "\n" [
   "                 [--description=TEXT] [--tags=WORDS] [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--status=FILE] [--base64] [--keep-work] FILE",
   "       vp thumbs [--root=data] [--ffmpeg=ffmpeg] [ID...]",
   "       vp transcribe [--root=data] --whisper=PROG --model=FILE [--vad-model=FILE] [--ffmpeg=ffmpeg] [--status=FILE] [--force] ID...",
-  "       vp user add    [--root=data] [--iterations=600000] --name=NAME USERNAME   (the password is stdin's first line)",
-  "       vp user passwd [--root=data] [--iterations=600000] USERNAME               (the password is stdin's first line)",
-  "       vp user list   [--root=data]"].
+  "       vp user list   [--root=data]",
+  "       vp user remove [--root=data] HANDLE"].
 
 main = case PR.args Unit of
     command :: rest -> (case split rest of
@@ -64,13 +62,12 @@ main = case PR.args Unit of
 dispatch : String -> List (String, String) -> List String -> Unit .
 dispatch command opts operands =
   known = if command == "serve" then ["root", "host", "port", "quiet", "ffmpeg", "ffprobe", "max-upload-mb", "ingest-limit-s",
-        "hash-iterations", "lockout-after", "lockout-s", "signin-days", "registration", "signups-per-hour", "min-password",
-        "uploads-per-day", "whisper", "whisper-model", "vad-model"]
+        "lockout-after", "lockout-s", "registration", "signups-per-hour", "uploads-per-day", "whisper", "whisper-model", "vad-model"]
     else if command == "put" then ["root", "expect"]
     else if command == "verify" then ["root"]
     else if command == "ingest" then ["root", "id", "title", "uploader", "account", "description", "tags", "ffmpeg", "ffprobe", "status", "base64", "keep-work", "limit-s"]
     else if command == "transcribe" then ["root", "whisper", "model", "vad-model", "ffmpeg", "status", "limit-s", "force", "keep-work"]
-    else if command == "user" then ["root", "name", "iterations"]
+    else if command == "user" then ["root"]
     else if command == "thumbs" then ["root", "ffmpeg"]
     else Nil;
   case L.find (fn o -> case o of (name, _) -> not (L.member name known)) opts of
@@ -129,9 +126,8 @@ serveCommand opts operands =
   root = option "root" "data" opts;
   host = option "host" "127.0.0.1" opts;
   if operands != Nil then PR.fail 2 "vp serve takes no operands\n{usage}"
-  else case numbers [("port", 8080), ("max-upload-mb", 12), ("ingest-limit-s", 1800), ("hash-iterations", Accounts.defaultIterations),
-      ("lockout-after", 5), ("lockout-s", 900), ("signin-days", 30), ("signups-per-hour", 20), ("min-password", 10),
-      ("uploads-per-day", 20)] opts of
+  else case numbers [("port", 8080), ("max-upload-mb", 12), ("ingest-limit-s", 1800),
+      ("lockout-after", 5), ("lockout-s", 900), ("signups-per-hour", 20), ("uploads-per-day", 20)] opts of
     Err why -> PR.fail 2 why
   | Ok ns ->
       port = valueOf "port" ns;
@@ -140,7 +136,6 @@ serveCommand opts operands =
       else if mb < 1 or mb * 1000000 > App.uploadCeiling then
         PR.fail 2 "--max-upload-mb must be from 1 to {App.uploadCeiling / 1000000}: std/live reads a WebSocket message of at most 16 MiB, and a file travels in one as base64"
       else if valueOf "lockout-after" ns < 1 then PR.fail 2 "--lockout-after must be at least 1"
-      else if valueOf "hash-iterations" ns < 1 then PR.fail 2 "--hash-iterations must be at least 1"
       else if not (L.member (option "registration" "open" opts) ["open", "closed"]) then PR.fail 2 "--registration is open or closed"
       else if given "whisper" opts and not (given "whisper-model" opts) then PR.fail 2 "--whisper needs --whisper-model, the model file"
       else case Store.open root of
@@ -150,10 +145,9 @@ serveCommand opts operands =
             ffmpeg = option "ffmpeg" "ffmpeg" opts, ffprobe = option "ffprobe" "ffprobe" opts,
             vp = (case Proc.self Unit of Ok path -> path | Err _ -> "vp"),
             maxUpload = mb * 1000000, ingestLimitS = valueOf "ingest-limit-s" ns,
-            iterations = valueOf "hash-iterations" ns, lockoutAfter = valueOf "lockout-after" ns,
-            lockoutS = valueOf "lockout-s" ns, signinDays = valueOf "signin-days" ns,
+            lockoutAfter = valueOf "lockout-after" ns, lockoutS = valueOf "lockout-s" ns,
             registration = option "registration" "open" opts == "open", signupsPerHour = valueOf "signups-per-hour" ns,
-            minPassword = valueOf "min-password" ns, uploadsPerDay = valueOf "uploads-per-day" ns,
+            uploadsPerDay = valueOf "uploads-per-day" ns,
             whisper = option "whisper" "" opts, whisperModel = option "whisper-model" "" opts, vadModel = option "vad-model" "" opts,
             ready = (fn p -> print "vp: serving {root} at http://{host}:{p}/") }.
 
@@ -234,31 +228,18 @@ stateOf root id = case Catalogue.pointerText root id of
 
 # ---- vp user -------------------------------------------------------------------------------
 
-# the password: stdin's first line (never echoed back, never logged)
-password : Unit -> String .
-password u = case PR.readLine Unit of O.Some l -> S.dropCr l | O.None -> "".
-
 userCommand : List (String, String) -> List String -> Unit .
 userCommand opts operands =
   root = option "root" "data" opts;
-  case number "iterations" Accounts.defaultIterations opts of
-    Err why -> PR.fail 2 why
-  | Ok iterations ->
-      if iterations < 1 then PR.fail 2 "--iterations must be at least 1"
-      else case operands of
-        ["add", username] ->
-          if not (given "name" opts) then PR.fail 2 "vp user add: --name is needed\n{usage}"
-          else (case Accounts.add root username (option "name" "" opts) (password Unit) iterations (Clock.now Unit) of
-            Ok a -> print "added {a.username} ({a.name}) to {Accounts.accountsPath root}"
-          | Err why -> PR.fail 1 "vp user add: {why}")
-      | ["passwd", username] -> (case Accounts.passwd root username (password Unit) iterations (Clock.now Unit) of
-            Ok a -> print "changed the password of {a.username}; devices signed in under the old one are signed out"
-          | Err why -> PR.fail 1 "vp user passwd: {why}")
-      | ["list"] -> (case Accounts.load root of
-            Ok accounts -> (if accounts == Nil then print "no accounts in {Accounts.accountsPath root}"
-              else L.each (fn a -> print "{a.username}\t{a.name}\t{a.iterations} iterations") accounts)
-          | Err why -> PR.fail 1 "vp user list: {why}")
-      | _ -> PR.fail 2 usage.
+  case operands of
+    ["list"] -> (case Accounts.load root of
+        Ok accounts -> (if accounts == Nil then print "no accounts in {Accounts.keysPath root}"
+          else L.each (fn a -> print "{a.handle}\t{a.public}\t{a.at}") accounts)
+      | Err why -> PR.fail 1 "vp user list: {why}")
+  | ["remove", handle] -> (case Accounts.remove root handle (Clock.now Unit) of
+        Ok _ -> print "removed {handle}: its handle and key cannot be used again"
+      | Err why -> PR.fail 1 "vp user remove: {why}")
+  | _ -> PR.fail 2 usage.
 
 # ---- vp put ----------------------------------------------------------------------------
 

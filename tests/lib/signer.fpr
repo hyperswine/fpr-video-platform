@@ -1,0 +1,46 @@
+# signer.fpr -- Ed25519 SIGNING (RFC 8032 5.1.6), for the tests only: they
+# play the browser, which std/signkey signs with in a real page. Built on
+# std/ed25519's arithmetic; checked against RFC 8032's vectors in
+# tests/accounts.fpr. Not constant time: never for a real key.
+Ed = use "std/ed25519".
+Sha = use "std/sha".
+E = use "std/encoding".
+L = use "std/list".
+
+# little-endian bytes of n, `count` of them
+le : Int -> Int -> String .
+le n count = strJoin "" (L.map (fn i -> chr (band (BITSHIFTR n (8 * i)) 255)) (L.range 0 (count - 1))).
+
+# a point as 32 bytes: y, and x's low bit in the top bit
+encode : Ed.Point -> String .
+encode pt =
+  zi = Ed.inverse pt.z;
+  x = Ed.md (pt.x * zi);
+  y = Ed.md (pt.y * zi);
+  le (y + BITSHIFTL (band x 1) 255) 32.
+
+# the scalar and prefix of a 32-byte seed
+expand : String -> (Int, String) .
+expand seed =
+  h = Sha.sha512Bytes seed;
+  a0 = Ed.littleEndian (substr h 0 32);
+  a = bor (band a0 (BITSHIFTL 1 254 - 8)) (BITSHIFTL 1 254);
+  (a, substr h 32 32).
+
+publicOf : String -> String .
+publicOf seed = case expand seed of (a, _) -> encode (Ed.times a Ed.base).
+
+sign : String -> String -> String .
+sign seed message = case expand seed of (a, prefix) ->
+  pub = encode (Ed.times a Ed.base);
+  r = Ed.littleEndian (Sha.sha512Bytes (strcat prefix message)) % Ed.order;
+  big = encode (Ed.times r Ed.base);
+  k = Ed.littleEndian (Sha.sha512Bytes (strJoin "" [big, pub, message])) % Ed.order;
+  strcat big (le ((r + k * a) % Ed.order) 32).
+
+# hex in, hex out, with std/signkey's prefix: what the page would send
+publicHex : String -> String .
+publicHex seedHex = case E.fromHex seedHex of Ok s -> E.hex (publicOf s) | Err _ -> "".
+
+signHex : String -> String -> String .
+signHex seedHex message = case E.fromHex seedHex of Ok s -> E.hex (sign s (strcat "fpr-signkey/v1\n" message)) | Err _ -> "".

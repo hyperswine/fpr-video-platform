@@ -1,9 +1,9 @@
 # tools/check-browser.sol -- playback in a real browser, against the design's
 # timing contract (section 7.3), then accounts and uploads. It builds
 # build/vp, serves the store on a free port, runs tests/browser/playback.cjs
-# against it and stops the server; then it makes a scratch root with one
-# account (`vp user add`) and a 4 s clip (ffmpeg's testsrc), serves that with
-# a 1 MB upload cap and a brake of 3, and runs tests/browser/upload.cjs.
+# against it and stops the server; then it makes a scratch root with a 4 s
+# clip (ffmpeg's testsrc), serves it with a 1 MB upload cap and a brake of 3,
+# and runs tests/browser/upload.cjs, which signs up in the browser.
 #
 #   fpr sol tools/check-browser.sol [--root=data] [--video=sample] [--runs=3]
 #
@@ -58,16 +58,13 @@ browse base video runs = Proc.inheritNow (ProcessSpec
   ["node", "tests/browser/playback.cjs", base, "build/browser-check.json"]
   "" [("VIDEO", video), ("RUNS", runs)] "" 0).
 
-# the upload check's account
-checkUser = "checker".
-checkPassword = "a password for the browser check".
-checkName = "Check Person".
+# the name the upload check signs up with
+checkName = "checker".
 
 uploadCheck : String -> String -> Result Int String .
 uploadCheck base clip = Proc.inheritNow (ProcessSpec
   ["node", "tests/browser/upload.cjs", base, "build/upload-check.json"]
-  "" [("VP_USER", checkUser), ("VP_PASSWORD", checkPassword), ("VP_VIDEO_FILE", clip), ("VP_NAME", checkName),
-      ("VP_MAX_MB", "1"), ("VP_LOCKOUT", "3")] "" 0).
+  "" [("VP_VIDEO_FILE", clip), ("VP_NAME", checkName), ("VP_MAX_MB", "1"), ("VP_LOCKOUT", "3")] "" 0).
 
 # start `vp serve` with these arguments, run `check` against it, stop it
 served : List String -> (String -> Result Int String) -> Result Int String .
@@ -101,8 +98,6 @@ argv =
    scratch = "build/browser-upload";
    _ = capture ["rm", "-rf", scratch];
    _ = capture ["mkdir", "-p", scratch];
-   _ = (case unwrap (Proc.runNow (ProcessSpec ["build/vp", "user", "add", "--root={scratch}", "--iterations=20000", "--name={checkName}", checkUser] "" [] "{checkPassword}\n" 0)) of
-       ProcessResult status _ err -> if status == 0 then Unit else error "check-browser: vp user add: {err}");
    clip = "{scratch}/clip.mp4";
    _ = capture ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:duration=4",
      "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", clip];
