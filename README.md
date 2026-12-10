@@ -76,8 +76,12 @@ The `vp` command:
 vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--quiet]
           [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--max-upload-mb=12] [--ingest-limit-s=1800]
           [--hash-iterations=600000] [--lockout-after=5] [--lockout-s=900] [--signin-days=30]
-vp ingest [--root=data] --id=ID --title=TITLE [--uploader=NAME] [--account=USER]
+          [--registration=open|closed] [--signups-per-hour=20] [--min-password=10] [--uploads-per-day=20]
+          [--whisper=PROG --whisper-model=FILE [--vad-model=FILE]]
+vp ingest [--root=data] --id=ID --title=TITLE [--uploader=NAME] [--account=USER] [--description=TEXT] [--tags=WORDS]
           [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--status=FILE] [--base64] [--keep-work] [--limit-s=1800] FILE
+vp transcribe [--root=data] --whisper=PROG --model=FILE [--vad-model=FILE] [--ffmpeg=ffmpeg] [--force] ID...
+vp thumbs [--root=data] [--ffmpeg=ffmpeg] [ID...]   320-pixel list thumbnails (serve makes missing ones at start)
 vp user add    [--root=data] [--iterations=600000] --name=NAME USERNAME   the password is stdin's first line
 vp user passwd [--root=data] [--iterations=600000] USERNAME
 vp user list   [--root=data]
@@ -90,8 +94,10 @@ Port 0 picks a free port, and the line `vp: serving ROOT at URL` says which.
 `--quiet` drops the line per object request. std/live keeps its state (none
 that lasts) in `ROOT/live.kvlog`.
 
-Accounts and uploads: there is no sign-up. Make an account on the server,
-with the password on stdin (read without echo first):
+Accounts and uploads: anyone can sign up at `/register` unless
+`--registration=closed`; `--signups-per-hour` and `--uploads-per-day` are the
+brakes. An account can also be made on the server, with the password on
+stdin (read without echo first):
 
 ```bash
 read -rs PW && printf '%s\n' "$PW" | build/vp user add --root=data --name="Display Name" username; unset PW
@@ -103,6 +109,12 @@ serve` runs each upload through `vp ingest`, one at a time, with the ffmpeg
 and ffprobe it is given (on the mini: `/opt/homebrew/bin/...`). The design,
 the threat model and the limits are in
 [docs/2026-12-10-ACCOUNTS-AND-UPLOADS.md](docs/2026-12-10-ACCOUNTS-AND-UPLOADS.md).
+
+With `--whisper` (whisper.cpp's `whisper-cli`) and a model, every upload
+gets a transcript, and videos without one are queued when the server starts.
+`/search?q=` searches titles, tags, uploaders, descriptions and
+transcripts; a transcript hit opens the video at that moment. See
+[docs/2026-12-11-SIGN-UP-SEARCH-AND-TRANSCRIPTS.md](docs/2026-12-11-SIGN-UP-SEARCH-AND-TRANSCRIPTS.md).
 
 `vp serve` lost two options with the port. `--web` named the player's
 directory, which is gone. `--idle-ms` and `--header-bytes` set how long a
@@ -123,11 +135,14 @@ until the server is restarted.
 |---|---|
 | `src/store.fpr` | the object store (section 4.3) |
 | `src/app.fpr` | the std/live application: model, update, the engine's configuration, the route handlers |
-| `src/pages.fpr` | the index, watch, sign-in and upload pages, in std/ui and std/media; the messages |
+| `src/pages.fpr` | the index, watch, search, sign-in, sign-up and upload pages, in std/ui and std/media; the messages |
 | `src/accounts.fpr` | accounts, signed-in devices and the brake on guessing, in `ROOT/accounts.jsonl` and `ROOT/signins.jsonl` |
 | `src/pbkdf2.fpr` | HMAC-SHA256 and PBKDF2-HMAC-SHA256 |
 | `src/ingest.fpr` | `vp ingest`: ffprobe's check, the ladder, the encode, the playlists and the pointer |
-| `src/catalogue.fpr` | the videos, read from their pointers |
+| `src/catalogue.fpr` | the videos, read from their pointers; describe, captions, retire |
+| `src/search.fpr` | words, matching, ranking and snippets (the draft's 11.4) |
+| `src/vtt.fpr` | WebVTT: read, tidy, write |
+| `src/transcribe.fpr` | `vp transcribe`: ffmpeg's WAV, whisper.cpp, the caption in the pointer |
 | `src/serve.fpr` | the route handlers: `/o/`, `/v/`, `/health`, bodies streamed from the store |
 | `src/origin.fpr` | the handlers' routes and the cache header table of section 4.2 |
 | `src/http1.fpr` | HTTP/1.1 as pure functions: request heads, ranges, conditional requests, response heads |
@@ -148,7 +163,7 @@ until the server is restarted.
 fpr test tests/*.fpr
 ```
 
-That runs the ten test files, 393 checks:
+That runs the eleven test files, 453 checks:
 
 - the store;
 - request heads, ranges and every response header, without a socket;
@@ -159,11 +174,14 @@ That runs the ten test files, 393 checks:
 - the ABR: the page's expression against the rules on 2018 cases, each rule,
   and a replay of six network traces through the expression;
 - the MP4 probe;
+- content: WebVTT, search words, matching, ranking and snippets, tags, the
+  sign-up rules, and describe, captions and retire on a scratch pointer;
 - accounts: the HMAC and PBKDF2 vectors, adding and checking accounts,
   devices, the brake, video IDs, the ladder, reading ffprobe's answer;
 - an upload end to end: sign in over a WebSocket, send a generated clip,
-  wait for Done, find it in the catalogue (needs ffmpeg and ffprobe, and
-  builds `build/vp` if it is missing or stale).
+  wait for Done, find it in the catalogue; search it, edit it, retire it,
+  and sign up (needs ffmpeg and ffprobe, and builds `build/vp` if it is
+  missing or stale).
 
 ### The browser check
 

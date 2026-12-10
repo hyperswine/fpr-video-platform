@@ -3,6 +3,7 @@
 # server needs no FP-RISC toolchain (only ffmpeg and ffprobe).
 #
 #   vp ingest --root=R --id=ID --title=T [--uploader=NAME] [--account=USER]
+#             [--description=TEXT] [--tags=a,b,c]
 #             [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--status=FILE] [--base64] FILE
 #
 # Steps (each written to the status file, when one is named, as one line:
@@ -31,6 +32,8 @@
 Store = use "store".
 Mp4 = use "mp4".
 Catalogue = use "catalogue".
+Search = use "search".
+Clock = use "std/clock".
 F = use "std/file".
 ST = use "std/stream".
 E = use "std/encoding".
@@ -43,6 +46,7 @@ O = use "std/option".
 R = use "std/result".
 
 Job = Record { root : String, id : String, title : String, uploader : String, account : String,
+  description : String, tags : List String,
   ffmpeg : String, ffprobe : String, source : String, base64 : Bool, status : String, keepWork : Bool, limitMs : Int }.
 
 # what ffprobe says about the source
@@ -236,7 +240,37 @@ encodePoster : Job -> Source -> String -> String -> Result String String .
 encodePoster job src work input =
   at = if src.durationMs / 2 < 1000 then src.durationMs / 2 else 1000;
   h = even (if src.height > 720 then 720 else src.height);
-  ffmpeg job ["-ss", seconds at, "-i", input, "-frames:v", "1", "-vf", "scale=-2:{h}", "-q:v", "3", "{work}/poster.jpg"].
+  next (ffmpeg job ["-ss", seconds at, "-i", input, "-frames:v", "1", "-vf", "scale=-2:{h}", "-q:v", "3", "{work}/poster.jpg"]) (fn _ ->
+    thumbnail job.ffmpeg job.limitMs "{work}/poster.jpg" "{work}/thumb.jpg").
+
+# a small JPEG for the lists, 320 pixels wide, from a poster: a list of a
+# dozen videos costs some 150 KB, where the posters cost 800 (and on a slow
+# link that is taken from the video being started)
+thumbnail : String -> Int -> String -> String -> Result String String .
+thumbnail prog limitMs poster out = runTool limitMs [prog, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+  "-i", poster, "-vf", "scale=320:-2", "-q:v", "5", out].
+
+# give the videos with a poster and no thumbnail one ("thumb" in the pointer);
+# the IDs given one, or why not
+thumbs : String -> String -> List String -> List (String, Result String String) .
+thumbs root prog ids = case Store.open root of
+    Err why -> L.map (fn id -> (id, Err why)) ids
+  | Ok store -> L.map (fn id -> (id, thumbOne root prog store id)) ids.
+
+thumbOne : String -> String -> Store.Store -> String -> Result String String .
+thumbOne root prog store id = case Catalogue.pointerText root id of
+    O.None -> Err "there is no video called {id}"
+  | O.Some text ->
+      e = Catalogue.entryOf id text 0 "";
+      if e.thumb != e.poster then Ok "has one"
+      else if e.poster == "" or not (Store.has store e.poster) then Ok "has no poster"
+      else
+        out = P.join (P.join root "tmp") "thumb-{id}-{Sys.timeUs Unit}.jpg";
+        r = next (thumbnail prog 60000 (Store.objectPath store e.poster) out) (fn _ ->
+          next (Store.putFile store O.None out) (fn h ->
+          next (Catalogue.change root id (fn doc -> Ok (Catalogue.setField "thumb" (J.JStr h) doc))) (fn _ -> Ok "made")));
+        _ = F.remove out;
+        r.
 
 # ---- playlists --------------------------------------------------------------------------------
 
@@ -306,18 +340,20 @@ variant work src lists audioCodecs audio r =
 
 # ---- the run ------------------------------------------------------------------------------------
 
-pointerOf : Job -> Source -> String -> String -> String -> J.Json .
-pointerOf job src manifest progressive poster = J.JObj [
+pointerOf : Job -> Source -> String -> String -> String -> String -> J.Json .
+pointerOf job src manifest progressive poster thumb = J.JObj [
   ("format", J.JNum 1), ("id", J.JStr job.id), ("title", J.JStr job.title), ("uploader", J.JStr job.uploader),
-  ("account", J.JStr job.account), ("duration_ms", J.JNum src.durationMs), ("state", J.JStr "ready"),
-  ("manifest", J.JStr manifest), ("progressive", J.JStr progressive), ("poster", J.JStr poster)].
+  ("account", J.JStr job.account), ("description", J.JStr job.description),
+  ("tags", J.JArr (L.map (fn t -> J.JStr t) job.tags)), ("published", J.JNum (Clock.now Unit)),
+  ("audio", J.JBool src.audio), ("duration_ms", J.JNum src.durationMs), ("state", J.JStr "ready"),
+  ("manifest", J.JStr manifest), ("progressive", J.JStr progressive), ("poster", J.JStr poster), ("thumb", J.JStr thumb)].
 
 publish : Job -> Store.Store -> String -> Source -> List Rung -> Result String String .
 publish job store work src rungs =
   dirs = L.append (L.map (fn r -> "{work}/{r.name}") rungs) ["{work}/audio"];
   next (stage job "storing the objects") (fn _ ->
   next (R.traverse filesOf dirs) (fn fileLists ->
-  next (putAll store (L.append (L.concat fileLists) ["{work}/progressive.mp4", "{work}/poster.jpg"])) (fn hashes ->
+  next (putAll store (L.append (L.concat fileLists) ["{work}/progressive.mp4", "{work}/poster.jpg", "{work}/thumb.jpg"])) (fn hashes ->
   next (R.traverse (fn d -> case F.readText "{d}/index.m3u8" of
       Err why -> Err why
     | Ok t -> (case F.writeText "{d}/hashed.m3u8" (rewrite d hashes t) of Ok _ -> Ok "{d}/hashed.m3u8" | Err why -> Err why)) dirs) (fn hashedPaths ->
@@ -331,7 +367,7 @@ publish job store work src rungs =
       (L.append variants [""]));
     next (case F.writeText "{work}/master.m3u8" master of Ok _ -> Ok Unit | Err why -> Err why) (fn _ ->
     next (putAll store ["{work}/master.m3u8"]) (fn m ->
-      pointer = pointerOf job src (hashOf m "{work}/master.m3u8") (hashOf hashes "{work}/progressive.mp4") (hashOf hashes "{work}/poster.jpg");
+      pointer = pointerOf job src (hashOf m "{work}/master.m3u8") (hashOf hashes "{work}/progressive.mp4") (hashOf hashes "{work}/poster.jpg") (hashOf hashes "{work}/thumb.jpg");
       path = Catalogue.pointerPath job.root job.id;
       next (case F.create (P.join job.root "videos") of Ok _ -> Ok Unit | Err why -> Err "cannot create {job.root}/videos: {why}") (fn _ ->
       if F.exists path then Err "a video called {job.id} appeared while this one was being made"
@@ -401,3 +437,17 @@ uniqueId taken title =
   else
     found = Sys.loop 2 (fn n -> if taken "{base}-{n}" then (True, n + 1) else (False, n));
     "{base}-{found}".
+
+# ---- tags ----------------------------------------------------------------------------------
+
+# tags from what an uploader typed: its words as search splits text
+# (search.fpr; a tag is one word, so "terra-ii" is two), lower-cased, repeats
+# dropped, in the order typed. At most 12 tags of at most 32 bytes: a tag is
+# a short word shown on the page as a chip, and more are refused, never dropped
+tagsOf : String -> Result (List String) String .
+tagsOf typed =
+  tags = L.unique (Search.words typed);
+  if L.length tags > 12 then Err "At most 12 tags: there are {L.length tags}."
+  else case L.find (fn t -> strlen t > 32) tags of
+    O.Some t -> Err "A tag is at most 32 characters: \"{t}\" is longer."
+  | O.None -> Ok tags.

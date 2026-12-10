@@ -1,0 +1,124 @@
+# Content: WebVTT (vtt.fpr), search (search.fpr), tags (ingest.fpr), the
+# sign-up rules (accounts.fpr) and the pointer changes (catalogue.fpr), each
+# checked without a server.
+Vtt = use "../src/vtt".
+Search = use "../src/search".
+Ingest = use "../src/ingest".
+Accounts = use "../src/accounts".
+Catalogue = use "../src/catalogue".
+Test = use "std/test".
+PR = use "std/program".
+F = use "std/file".
+P = use "std/path".
+J = use "std/jsondoc".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+
+sampleVtt = strJoin "\n" [
+  "WEBVTT", "",
+  "00:00:00.000 --> 00:00:02.220", " Welcome to <i>the</i> Terra &amp; 2.", "",
+  "NOTE a comment block", "",
+  "intro-2", "00:02.720 --> 00:07.240 align:start", "The hive", "form", "",
+  "00:00:07.240 --> 00:00:08.000", "The hive form", "",
+  "00:00:08.000 --> 00:00:09.000", "   ", "",
+  "00:00:09.500 --> 00:01:30.000", "past the end", ""].
+
+cuesOf : String -> List (Int, Int, String) .
+cuesOf t = case Vtt.parse t of Ok cs -> L.map (fn c -> (c.start, c.end, c.text)) cs | Err _ -> [(0 - 1, 0 - 1, "not parsed")].
+
+docs = [
+  Search.doc "river" 300 "How the Hiveform builds by the river" ["terra", "strategy"] "Terra II"
+    "A narrated walkthrough of tower placement near the river, recorded for the check. Café crème optional."
+    [(30, 2650, "Hello and welcome to this short demonstration."), (2650, 6950, "the Republic answers from the northern hills")],
+  Search.doc "anim" 200 "Unit animations, batch 10" ["animation", "terra"] "Terra II" "" Nil,
+  Search.doc "older" 100 "Hills of the Republic" Nil "Someone" "" Nil,
+  Search.doc "newer" 400 "Republic parade" Nil "Someone" "" Nil].
+
+ids q = L.map (fn f -> f.id) (Search.find q docs).
+
+hitsOf q id = case L.find (fn f -> f.id == id) (Search.find q docs) of O.Some f -> L.map (fn h -> (h.field, h.at)) f.hits | O.None -> Nil.
+
+thumbOf : String -> String .
+thumbOf json = case Catalogue.entryOf "x" json 0 "" of e -> e.thumb.
+
+isOk : Result a String -> Bool .
+isOk r = case r of Ok _ -> True | Err _ -> False.
+
+longDesc = strJoin " " (L.map (fn i -> "filler{i}") (L.range 1 40)).
+
+main =
+  root = "build/test-content-{Sys.timeUs Unit}";
+  _ = F.create (P.join root "videos");
+  pointer = "\{\"format\":1,\"id\":\"clip\",\"title\":\"Clip\",\"account\":\"ada\",\"duration_ms\":5000,\"manifest\":\"\",\"progressive\":\"\",\"poster\":\"\"}";
+  _ = F.writeText (Catalogue.pointerPath root "clip") pointer;
+  described = Catalogue.describe root "clip" "New title" "Line one\nline two" ["a", "b"];
+  captioned = Catalogue.withCaption root "clip" (S.repeat 64 "a") "en" "English (auto-generated)" "machine";
+  recaptioned = Catalogue.withCaption root "clip" (S.repeat 64 "b") "en" "English (auto-generated)" "machine";
+  uploaderCaption = Catalogue.withCaption root "clip" (S.repeat 64 "c") "en" "English" "uploader";
+  entry = (case Catalogue.pointerText root "clip" of O.Some t -> Catalogue.entryOf "clip" t 0 "" | O.None -> Catalogue.entryOf "clip" "" 0 "");
+  shown = (case Catalogue.shown entry.captions of O.Some c -> c.object | O.None -> "");
+  retired = Catalogue.retire root "clip";
+  _ = F.writeText (Catalogue.pointerPath root "clip") pointer;
+  retiredAgain = Catalogue.retire root "clip";
+  retiredFiles = (case F.list (P.join root "retired") of Ok ns -> L.length ns | Err _ -> 0);
+  _ = F.removeAll root;
+  PR.exit (Test.run [
+    # WebVTT
+    Test.equal "vtt: times with and without hours, identifiers, settings, tags and entities"
+      [(0, 2220, "Welcome to the Terra & 2."), (2720, 7240, "The hive form"), (7240, 8000, "The hive form"), (8000, 9000, ""), (9500, 90000, "past the end")]
+      (cuesOf sampleVtt),
+    Test.that "vtt: a file that does not start with WEBVTT is refused" (not (isOk (Vtt.parse "00:00.000 --> 00:01.000\nhi"))),
+    Test.equal "vtt: a byte-order mark is allowed" 1 (L.length (cuesOf (strJoin "" [chr 239, chr 187, chr 191, "WEBVTT\n\n00:00.000 --> 00:01.000\nhi\n"]))),
+    Test.equal "vtt: a bad time is not a cue" 0 (L.length (cuesOf "WEBVTT\n\n0:00.000 --> 00:01.000\nhi\n")),
+    Test.equal "vtt: tidy drops empty and repeated cues and keeps times inside the video"
+      [(0, 2220, "Welcome to the Terra & 2."), (2720, 7240, "The hive form"), (9500, 10000, "past the end")]
+      (case Vtt.parse sampleVtt of Ok cs -> L.map (fn c -> (c.start, c.end, c.text)) (Vtt.tidy 10000 cs) | Err _ -> Nil),
+    Test.equal "vtt: render and parse again" [(1000, 61500, "a < b & c --> d")]
+      (cuesOf (Vtt.render [{ start = 1000, end = 61500, text = "a < b & c --> d" }])),
+    Test.equal "vtt: an hour's time" "01:02:03.004" (Vtt.timeText 3723004),
+    # words
+    Test.equal "words: split at punctuation, lower-cased" ["terra", "ii", "faction", "hq", "2"] (Search.words "Terra-II: Faction HQ #2!"),
+    Test.equal "words: UTF-8 stays inside words, uncased" ["café", "crème", "Ünïcode"] (Search.words "Café crème, Ünïcode"),
+    Test.equal "words: none in punctuation" Nil (Search.words " -- ,, "),
+    # matching and ranking
+    Test.equal "search: a title word ranks above a transcript word; newer first among equals" ["newer", "older", "river"] (ids "republic"),
+    Test.equal "search: every word must match" ["river"] (ids "river hills"),
+    Test.equal "search: the last word may be a prefix" ["river"] (ids "towe"),
+    Test.equal "search: an earlier word may not" Nil (ids "towe river"),
+    Test.equal "search: a word ending in a space is whole" Nil (ids "towe "),
+    Test.equal "search: tags and the uploader are searched" ["river", "anim"] (ids "terra"),
+    Test.equal "search: UTF-8 matches byte for byte, ASCII case folded" ["river"] (ids "CAFé"),
+    Test.equal "search: non-ASCII letters are not folded" Nil (ids "CAFÉ"),
+    Test.equal "search: nothing for an empty query" Nil (ids "  "),
+    Test.equal "search: hits are the description and the cues that matched" [("description", 0 - 1), ("transcript", 2650)] (hitsOf "northern river" "river"),
+    Test.equal "search: a cue hit carries its start" [("transcript", 30)] (hitsOf "demonstration" "river"),
+    Test.equal "snippet: a short description whole" "abc def" (Search.around "abc def" "def" False),
+    Test.that "snippet: a long one cut around the word, with ellipses"
+      (case Search.around (strcat longDesc " needle here and more text after it to make it long enough to cut at the end too") "needle" False of
+         t -> S.contains "needle" t and S.startsWith "..." t and strlen t < 200),
+    # tags
+    Test.equal "tags: words, lower-cased, repeats dropped" (Ok ["terra", "ii", "strategy"]) (Ingest.tagsOf "Terra-II, strategy #terra"),
+    Test.that "tags: more than 12 are refused" (not (isOk (Ingest.tagsOf (strJoin " " (L.map (fn i -> "t{i}") (L.range 1 13)))))),
+    Test.that "tags: a tag longer than 32 is refused" (not (isOk (Ingest.tagsOf (S.repeat 33 "x")))),
+    Test.equal "tags: none" (Ok Nil) (Ingest.tagsOf "  "),
+    # sign-up rules
+    Test.equal "sign-up: fine" "" (Accounts.signupProblem 10 "ada" "Ada L." "a long passphrase" "a long passphrase"),
+    Test.that "sign-up: a short username" (Accounts.signupProblem 10 "ad" "Ada" "a long passphrase" "a long passphrase" != ""),
+    Test.that "sign-up: a long username" (Accounts.signupProblem 10 (S.repeat 33 "a") "Ada" "a long passphrase" "a long passphrase" != ""),
+    Test.that "sign-up: an upper-case username" (Accounts.signupProblem 10 "Ada" "Ada" "a long passphrase" "a long passphrase" != ""),
+    Test.that "sign-up: no display name" (Accounts.signupProblem 10 "ada" "  " "a long passphrase" "a long passphrase" != ""),
+    Test.that "sign-up: a short password" (S.contains "at least 10" (Accounts.signupProblem 10 "ada" "Ada" "short" "short")),
+    Test.that "sign-up: the password is the username" (Accounts.signupProblem 3 "adalovelace" "Ada" "adalovelace" "adalovelace" != ""),
+    Test.that "sign-up: two different passwords" (S.contains "not the same" (Accounts.signupProblem 10 "ada" "Ada" "a long passphrase" "a long passphrase!")),
+    # pointer changes
+    Test.that "describe: written" (isOk described),
+    Test.equal "describe: the title, description and tags" ("New title", "Line one\nline two", ["a", "b"]) (entry.title, entry.description, entry.tags),
+    Test.that "captions: written" (isOk captioned and isOk recaptioned and isOk uploaderCaption),
+    Test.equal "captions: one per source and language, the uploader's shown" (2, S.repeat 64 "c") (L.length entry.captions, shown),
+    Test.equal "captions: the transcript state" "done" entry.transcript,
+    Test.that "retire: twice, both kept" (isOk retired and isOk retiredAgain and retiredFiles == 2),
+    Test.equal "thumb: the poster stands in for an old pointer" "p1" (thumbOf "\{\"poster\":\"p1\"}"),
+    Test.equal "thumb: its own when it has one" "t1" (thumbOf "\{\"poster\":\"p1\",\"thumb\":\"t1\"}"),
+    Test.that "retire: an unknown video is refused" (not (isOk (Catalogue.retire root "nope")))
+  ]).

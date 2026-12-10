@@ -1,78 +1,133 @@
 profile extbase.
-# pages.fpr -- the pages, in std/ui and std/media: the list of videos and the
-# watch page. No HTML, CSS or JavaScript here: std/ui lays the pages out,
-# std/media draws the video, its controls and its engine.
+# pages.fpr -- the pages, in std/ui and std/media. No HTML, CSS or JavaScript
+# here: std/ui lays the pages out, std/media draws the video, its controls
+# and its engine.
 #
-# Every page has a header: the list of videos on the left; on the right the
-# signed-in account's name, Upload and Sign out, or Sign in. `/signin` and
-# `/upload` are the account pages (app.fpr has what they do).
+# Every page has the same header: the name of the site (a link to the list),
+# the search box, and on the right the signed-in account's name, Upload and
+# Sign out, or Sign in and Sign up. The pages:
 #
-# The watch page shows the video (Media.screen: the engine and std's controls
-# with scripts, the browser's own controls and the progressive MP4 without),
-# its title, uploader and plays, a link to the MP4 and one back to the list.
-# The Player record (a client field) is what the controls are bound to, so an
-# input is acknowledged in the page without a trip to the server.
+#   /                 the latest videos, as a grid of cards
+#   /watch/ID         the video, its title, uploader and plays, its tags and
+#                     description, its transcript (each line seeks there), and
+#                     more videos beside it; its uploader can edit the details
+#                     or retire it. ?t=SECONDS starts it there.
+#   /search?q=WORDS   the videos a search finds (search.fpr), with where each
+#                     matched: a line of its description, or lines of its
+#                     transcript that open the video at that moment
+#   /signin, /register, /upload   the account pages (app.fpr has what they do)
 #
-# (No signature here names a std/media record: one outside std/media cannot,
-# fprisc's docs/2026-12-10-STD-MEDIA.md, "Friction found".)
+# The look is one dark theme (`look`): video looks best on a dark page.
+#
+# (No signature here names a record of another module: one outside it
+# cannot, fprisc's docs/2026-12-10-STD-MEDIA.md, "Friction found". So the
+# functions that take catalogue entries or search results go without.)
 
 Catalogue = use "catalogue".
 Media = use "std/media".
 UI = use "std/ui".
 G = use "std/view".
 B = use "std/browser".
+E = use "std/encoding".
 S = use "std/string".
 L = use "std/list".
 O = use "std/option".
+Ord = use "std/order".
 
 # where a session's page is
-Page = Type (Index | Watch String | SignInPage | UploadPage | Missing String).
+Page = Type (Index | Watch String | Search String | SignInPage | RegisterPage | UploadPage | Missing String).
+
+# the path and query of an address
+pathOf : String -> String .
+pathOf url = case S.indexOf "?" url of O.Some at -> S.left at url | O.None -> url.
+
+queryOf : String -> List (String, String) .
+queryOf url = case S.indexOf "?" url of
+    O.Some at -> E.query (S.dropLeft (at + 1) (case S.indexOf "#" url of O.Some h -> S.left h url | O.None -> url))
+  | O.None -> Nil.
+
+param : String -> String -> String .
+param name url = case L.find (fn kv -> case kv of (k, _) -> k == name) (queryOf url) of O.Some (_, v) -> v | O.None -> "".
 
 # the page an address names
 pageAt : String -> Page .
 pageAt url =
-  at = strIndexOf "?" url;
-  path = if at < 0 then url else S.left at url;
+  path = pathOf url;
   rest = S.dropLeft 7 path;
   if path == "/" then Index
   else if path == "/signin" then SignInPage
+  else if path == "/register" then RegisterPage
   else if path == "/upload" then UploadPage
+  else if path == "/search" then Search (param "q" url)
   else if S.startsWith "/watch/" path and rest != "" and strIndexOf "/" rest < 0 then Watch rest
   else Missing path.
+
+# where ?t= asks a watch page to start, in ms (-1: from the start). Seconds,
+# as a whole number or with a fraction ("75", "75.5")
+startOf : String -> Int .
+startOf url =
+  t = param "t" url;
+  case S.split "." t of
+    [whole] -> (case S.toInt whole of Ok n -> (if n >= 0 then n * 1000 else 0 - 1) | Err _ -> 0 - 1)
+  | [whole, frac] -> (case (S.toInt whole, S.toInt (S.left 3 (strcat frac "00"))) of
+      (Ok n, Ok f) -> if n >= 0 and f >= 0 then n * 1000 + f else 0 - 1
+    | _ -> 0 - 1)
+  | _ -> 0 - 1.
+
+searchUrl : String -> String .
+searchUrl q = "/search?q={E.url q}".
 
 # the client's own state: the player record std/media keeps current
 Client = Record { player : Media.Player }.
 
-# what every page holds for the account: the device's token (put in the hidden
-# input by std/browser's storage script, from localStorage), the sign-in form
-# and the upload's title. Mirrored to the server (Live.SyncClientState), except
-# the password, which std/live never mirrors as typed: it travels only as a
-# sign-in's argument.
-Acct = Record { tok : String, user : String, pw : String, title : String }.
+# what every page holds for the account, the forms and the search box: the
+# device's token (put in the hidden input by std/browser's storage script,
+# from localStorage), the sign-in and sign-up forms, the upload's or the
+# edit's title, description and tags (apart, so a late upload's emptying
+# cannot reach an open edit), and the search box. Mirrored to the
+# server (Live.SyncClientState), except the passwords, which std/live never
+# mirrors as typed: they travel only as a sign-in's or a sign-up's arguments.
+Acct = Record { tok : String, user : String, name : String, pw : String, pw2 : String,
+  title : String, desc : String, tags : String, q : String,
+  etitle : String, edesc : String, etags : String }.
 acct : Acct .
-acct = { tok = "", user = "", pw = "", title = "" }.
+acct = { tok = "", user = "", name = "", pw = "", pw2 = "", title = "", desc = "", tags = "", q = "", etitle = "", edesc = "", etags = "" }.
 
 # THE APPLICATION'S MESSAGES (app.fpr's update reads them). They are declared
 # here, beside Acct, because a message field cannot be typed with another
 # module's record (README, "Records across modules").
 #   Arrive url                std/live's route
 #   Saw id state              std/media's report of the player's transitions
-#   Rescan, Scanned raw       the catalogue read again (driver only: sid 0)
 #   Mirror acct               the page's account state, every 300 ms when it changed
 #   SignIn user password      the sign-in form; SignOut the header's button
+#   Register password again   the sign-up form (the names come mirrored)
+#   Find words                the search box's Enter
 #   Picked "name:base64"      the file picker's file (std/view's uploadWith)
-#   Upload title              the Upload button
-# and the answers of the work the driver does for update (sid 0 only):
+#   Upload title description  the Upload button (the tags come mirrored)
+#   Jump id ms                a transcript line: play the video from there
+#   Edit id, SaveEdit id title description, CancelEdit    the uploader's edit
+#   Retire id, ConfirmRetire id, CancelRetire              the uploader's retiring
+# and what only the driver sends (sid 0; a page that sends one is ignored):
+#   Rescan, Scanned raw                  the catalogue read again
 #   Verified sid user name salt token    a sign-in checked ("" name: refused)
+#   Registered sid user name salt token why   a sign-up done ("" why: made)
 #   Resumed sid token user name          a remembered device checked ("" user: not known)
+#   RegisterDue, UploadDue, EditDue      a form's message again (with its sid), once its mirrored fields are in
 #   Stored sid key name bytes why        an upload written to ROOT/tmp ("" why: kept)
-#   Launched key why                     an ingest process started ("" why: started)
-#   Poll, Polled key status              an ingest's status file read
+#   Launched key why                     a job's process started ("" why: started)
+#   Poll, Polled key status              a job's status file read
+#   Changed sid id why                   an edit or a retiring written ("" why: done)
 #   Noted why                            a journal append's failure ("" when none)
-Msg = Type (Arrive String | Saw String String | Rescan | Scanned (List (String, String, Int))
-  | Mirror Acct | SignIn String String | SignOut | Picked String | Upload String
-  | Verified Int String String String String | Resumed Int String String String
-  | Stored Int Int String Int String | Launched Int String | Poll | Polled Int String | Noted String).
+Msg = Type (Arrive String | Saw String String | Rescan | Scanned (List (String, String, Int, String))
+  | Mirror Acct | SignIn String String | SignOut | Register String String | Find String
+  | Picked String | Upload String String | Jump String Int
+  | Edit String | SaveEdit String String String | CancelEdit
+  | Retire String | ConfirmRetire String | CancelRetire
+  | Verified Int String String String String | Registered Int String String String String String
+  | Resumed Int String String String | RegisterDue Int String String | UploadDue Int String String
+  | EditDue Int String String String
+  | Stored Int Int String Int String | Launched Int String | Poll | Polled Int String
+  | Changed Int String String | Noted String).
 
 codec = @Msg.
 
@@ -82,12 +137,16 @@ tokenHook = B.Attribute "data-device-token".
 object : String -> String .
 object h = "/o/{h}".
 
-# the Video std/media plays, from a catalogue entry
-videoOf entry = { Media.clip | id = entry.id, label = entry.title,
-  manifest = object entry.manifest, progressive = object entry.progressive,
-  poster = (if entry.poster == "" then "" else object entry.poster),
-  duration = entry.duration, preload = Media.PreloadMetadata,
-  tracks = L.map (fn c -> { Media.caption | src = object c.object, lang = c.lang, label = c.label }) entry.captions }.
+# the Video std/media plays, from a catalogue entry; the shown caption first
+videoOf entry =
+  ordered = (case Catalogue.shown entry.captions of
+      O.Some c -> c :: L.filter (fn o -> o.object != c.object) entry.captions
+    | O.None -> entry.captions);
+  { Media.clip | id = entry.id, label = entry.title,
+    manifest = object entry.manifest, progressive = object entry.progressive,
+    poster = (if entry.poster == "" then "" else object entry.poster),
+    duration = entry.duration, preload = Media.PreloadMetadata,
+    tracks = L.map (fn c -> { Media.caption | src = object c.object, lang = c.lang, label = c.label, kind = Media.Subtitles }) ordered }.
 
 # minutes and seconds of a duration in milliseconds, as std/media's clock writes it
 clock : Int -> String .
@@ -96,121 +155,324 @@ clock ms = Media.timeText Media.clock ms.
 plays : Int -> String .
 plays n = if n == 1 then "1 play" else "{n} plays".
 
+# ---- the look ---------------------------------------------------------------------------
 
+# std/ui's night palette with a violet accent: dark ink on it, so a primary
+# button reads well
+look : UI.Look .
+look = { UI.night | canvas = G.Rgb 15 16 20, surface = G.Rgb 24 26 32, raised = G.Rgb 31 34 42,
+  line = G.Rgb 40 44 54, lineStrong = G.Rgb 62 68 82,
+  accent = G.Rgb 139 148 255, accentInk = G.Rgb 14 15 30, accentSubtle = G.Rgb 36 39 74 }.
 
-# the page around `kids`: the account's client state, the hidden token, the header.
-# `who` is the signed-in display name ("" when nobody is)
+# the width the pages are laid out in, centred
+column : G.Attr .
+column = G.utilities [G.MaxWidth (G.Px 1240), G.MarginX G.Auto, G.Width (G.Pct 100)].
+
+# a centred card for the account forms
+formCard : List G.Node -> G.Node .
+formCard kids = UI.vstack { UI.stack | fill = UI.Slim, pad = 0 } [
+  UI.card { UI.panel | gap = 4, pad = 5, raised = True } kids].
+
+# ---- the frame ----------------------------------------------------------------------------
+
+# the page around `kids`: the account's client state, the hidden token, the
+# header. `who` is the signed-in display name ("" when nobody is)
 frame : String -> List G.Node -> G.Node .
-frame who kids = UI.page UI.day { UI.stack | gap = 4, pad = 4, fill = UI.Broad } [
-  UI.vstackWith { UI.stack | gap = 4 } (G.locals @Acct acct) (
-    UI.input { UI.field | kind = UI.HiddenField } [G.bind @Acct.tok, B.mark tokenHook ""] ::
-    header who :: kids)].
+frame who kids = UI.page look { UI.stack | gap = 0, pad = 0, fill = UI.Wide } [
+  UI.vstackWith { UI.stack | gap = 0 } (G.locals @Acct acct) [
+    UI.input { UI.field | kind = UI.HiddenField } [G.bind @Acct.tok, B.mark tokenHook ""],
+    header who,
+    UI.vstackWith { UI.stack | gap = 5, pad = 5, vary = [UI.OnNarrow [UI.PadOf 3, UI.GapOf 4]] } [column] kids]].
 
 header : String -> G.Node .
-header who = UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } (L.append [
-  UI.link { UI.txt | size = UI.Heading, tone = UI.Ink } "/" "Videos",
-  UI.space Unit]
-  (if who == "" then [UI.link { UI.txt | tone = UI.Accent } "/signin" "Sign in"]
-   else [UI.text { UI.txt | tone = UI.Muted } who,
-         UI.link { UI.txt | tone = UI.Accent } "/upload" "Upload",
-         UI.button UI.btn [G.send codec SignOut] "Sign out"])).
+header who = UI.hstackWith { UI.stack | gap = 4, pad = 3, align = UI.Center, vary = [UI.OnNarrow [UI.WrapOf True, UI.GapOf 2]] }
+  [G.utilities [G.BorderBottom (G.Px 1) (G.ThemeColour (G.NamedToken "bd-subtle")), G.Background (G.ThemeColour (G.NamedToken "bg-surface")),
+     G.Position G.Sticky, G.Top (G.Px 0), G.ZIndex 10]] [
+  UI.linkBox { UI.stack | gap = 2, align = UI.Center } "/" [
+    UI.hstack { UI.stack | gap = 2, align = UI.Center } [
+      UI.iconWith UI.Heading [G.utilities [G.Foreground (G.ThemeColour (G.NamedToken "ac"))]] UI.PlayIcon,
+      UI.label { UI.txt | size = UI.Heading, wrap = False } "Videos"]],
+  UI.vstackWith { UI.stack | fill = UI.Grow } [G.utilities [G.MaxWidth (G.Px 560)], G.narrow [G.MaxWidth (G.Pct 100), G.Basis (G.Pct 100)]] [
+    UI.input { UI.field | kind = UI.Search, placeholder = "Search titles, tags, descriptions and transcripts", suggest = "off" }
+      [G.bind @Acct.q, G.enterWith codec Find @Acct.q, G.Att "aria-label" "Search"]],
+  UI.space Unit,
+  UI.hstack { UI.stack | gap = 3, align = UI.Center } (
+    if who == "" then [
+      UI.link { UI.txt | tone = UI.Muted } "/signin" "Sign in",
+      UI.linkBox { UI.stack | pad = 0 } "/register" [UI.button { UI.btn | kind = UI.Primary } Nil "Sign up"]]
+    else [
+      UI.linkBox { UI.stack | pad = 0 } "/upload" [UI.button { UI.btn | kind = UI.Primary } Nil "Upload"],
+      UI.text { UI.txt | tone = UI.Muted, wrap = False } who,
+      UI.button { UI.btn | kind = UI.Quiet } [G.send codec SignOut] "Sign out"])].
 
-# ---- the list of videos ---------------------------------------------------------------
+heading : String -> G.Node .
+heading t = UI.label { UI.txt | size = UI.Title } t.
 
-index who videos = frame who [
-  UI.label { UI.txt | size = UI.Title } "Videos",
-  if videos == Nil then UI.text { UI.txt | tone = UI.Muted } "No videos yet: fpr sol tools/ingest.sol makes the sample."
-  else UI.vstack { UI.stack | gap = 3 } (L.map row videos)].
+# ---- cards ----------------------------------------------------------------------------------
 
-row v = UI.hstack { UI.stack | gap = 3, align = UI.Center } [
-  (if v.poster == "" then UI.none Unit
-   else Media.image { Media.still | src = object v.poster, alt = "", width = 160, height = 90 } Nil),
-  UI.vstack { UI.stack | gap = 1 } [
-    UI.link { UI.txt | size = UI.Heading, tone = UI.Accent } "/watch/{v.id}" v.title,
-    UI.text { UI.txt | tone = UI.Muted } (if v.uploader == "" then clock v.duration else "{v.uploader} · {clock v.duration}")]].
+# a thumbnail in a 16:9 box (letterboxed when it is not 16:9), the duration over its corner
+thumb entry big =
+  UI.layers UI.stack [G.utilities [G.AspectRatio 16 9, G.Overflow G.OverflowHidden, G.Radius (G.Px (if big then 12 else 8)),
+      G.Background (G.ThemeColour (G.NamedToken "bg-raised")), G.Width (G.Pct 100)]] [
+    (if entry.thumb == "" then UI.none Unit
+     else Media.image { Media.still | src = object entry.thumb, alt = "", fit = G.Contain } [G.utilities [G.Height (G.Pct 100)]]),
+    UI.overlay { UI.over | place = UI.AlongBottom, align = UI.End, pad = 2, through = True } Nil [
+      UI.labelWith { UI.txt | size = UI.Caption, tabular = True, wrap = False }
+        [G.utilities [G.Background (G.RgbaPercent 0 0 0 78), G.Foreground Media.white, G.PaddingX (G.Px 6), G.PaddingY (G.Px 1), G.Radius (G.Px 4)]]
+        (clock entry.duration)]].
 
-# ---- the watch page -------------------------------------------------------------------
+byline entry count = if entry.uploader == "" then plays count else "{entry.uploader} · {plays count}".
 
-# `engine` is std/media's, built for ladders of up to `most` renditions
-watch who engine most entry count = frame who [
-  UI.vstackWith { UI.stack | gap = 3 } (G.locals @Client { player = Media.initial engine (videoOf entry) })
-    (L.append (player engine most entry) [
-      UI.label { UI.txt | size = UI.Title } entry.title,
-      UI.hstack { UI.stack | gap = 2, align = UI.Center, wrap = True } [
-        UI.text { UI.txt | tone = UI.Muted } (if entry.uploader == "" then plays count else "{entry.uploader} · {plays count}"),
-        UI.space Unit,
-        Media.renditionLabel { UI.txt | tone = UI.Muted, tabular = True } @Client.player],
-      UI.hstack { UI.stack | gap = 3 } [
-        UI.linkOut UI.txt (object entry.progressive) "MP4",
-        UI.link { UI.txt | tone = UI.Accent } "/" "All videos"]])].
+# a video in the grid: its poster, title and byline; the whole card opens it
+card entry count = UI.linkBox { UI.stack | gap = 2 } "/watch/{entry.id}" [
+  thumb entry True,
+  UI.label { UI.txt | size = UI.Strong } entry.title,
+  UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } (byline entry count)].
+
+# a video in a list beside the player: a small poster and the title
+row entry count = UI.linkBox { UI.stack | gap = 0 } "/watch/{entry.id}" [
+  UI.hstack { UI.stack | gap = 3, align = UI.Start } [
+    UI.vstackWith UI.stack [G.utilities [G.Width (G.Px 168), G.FlexShrink 0]] [thumb entry False],
+    UI.vstack { UI.stack | gap = 1, fill = UI.Grow } [
+      UI.label { UI.txt | size = UI.Strong } entry.title,
+      UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } (byline entry count)]]].
+
+grid kids = UI.vstackWith UI.stack [G.utilities [G.Display G.Grid, G.GridColumns 3, G.ColumnGap (G.Px 20), G.RowGap (G.Px 28)],
+  G.narrow [G.GridColumns 1]] kids.
+
+playsIn counts id = case L.find (fn e -> case e of (k, _) -> k == id) counts of O.Some (_, n) -> n | O.None -> 0.
+
+# newest first, then by title
+newest videos = L.sortBy (fn a b -> if a.published != b.published then (if a.published > b.published then Ord.Less else Ord.Greater)
+    else S.compare a.title b.title) (fn v -> v) videos.
+
+# ---- the list of videos -----------------------------------------------------------------
+
+index who videos counts = frame who [
+  UI.hstack { UI.stack | align = UI.Baseline, gap = 3 } [
+    heading "Latest videos",
+    UI.label { UI.txt | tone = UI.Muted } (if videos == Nil then "" else if L.length videos == 1 then "1 video" else "{L.length videos} videos")],
+  if videos == Nil then empty "No videos yet." "Sign up and upload one, or run fpr sol tools/ingest.sol on the server for the sample."
+  else grid (L.map (fn v -> card v (playsIn counts v.id)) (newest videos))].
+
+empty : String -> String -> G.Node .
+empty title detail = UI.card { UI.panel | pad = 5, gap = 2 } [
+  UI.label { UI.txt | size = UI.Heading } title,
+  UI.text { UI.txt | tone = UI.Muted } detail].
+
+# ---- the watch page -----------------------------------------------------------------------
+
+# what the watch page knows besides the video: the viewer's username, whether
+# the details are being edited or the video retired, where ?t= starts it
+# (ms, -1 none), the notice of the last edit, the other videos and their plays
+watch who user engine most entry count editing confirming startAt notice others counts pending = frame who [
+  UI.hstack { UI.stack | gap = 5, align = UI.Start, vary = [UI.OnNarrow [UI.Stacked, UI.GapOf 4]] } [
+    UI.vstackWith { UI.stack | gap = 3, fill = UI.Grow } (G.locals @Client { player = Media.initial engine (videoOf entry) })
+      (L.concat [
+        player engine most entry,
+        (if startAt >= 0 then [UI.text { UI.txt | size = UI.Caption, tone = UI.Muted } "Press play to start at {clock startAt}."] else Nil),
+        [UI.label { UI.txt | size = UI.Title } entry.title,
+         UI.hstack { UI.stack | gap = 2, align = UI.Center, wrap = True } [
+           UI.text { UI.txt | tone = UI.Muted } (byline entry count),
+           UI.space Unit,
+           Media.renditionLabel { UI.txt | size = UI.Caption, tone = UI.Faint, tabular = True } @Client.player,
+           UI.linkOut { UI.txt | size = UI.Caption, tone = UI.Muted } (object entry.progressive) "Download MP4"]],
+        (if user != "" and user == entry.account then owner entry editing confirming notice else Nil),
+        (if editing then Nil else details entry),
+        transcript entry pending]),
+    UI.vstackWith { UI.stack | gap = 3 } [G.utilities [G.Width (G.Px 360), G.FlexShrink 0], G.narrow [G.Width (G.Pct 100)]] (
+      if others == Nil then Nil
+      else UI.label { UI.txt | size = UI.Overline, tone = UI.Muted } "More videos" :: L.map (fn v -> row v (playsIn counts v.id)) others)]].
 
 # the screen, or why this video cannot play here
 player engine most entry =
   if entry.rungs > most then [
     UI.text { UI.txt | tone = UI.Danger }
-      "This video has {entry.rungs} renditions and the player was built for at most {most}: restart vp serve to play it adaptively. The MP4 below plays as it is."]
-  else [Media.screen @Client.player (videoOf entry) (Media.controls engine @Client.player)].
+      "This video has {entry.rungs} renditions and the player was built for at most {most}: restart vp serve to play it adaptively. The MP4 link below plays as it is."]
+  else [UI.vstackWith UI.stack [G.utilities [G.Radius (G.Px 12), G.Overflow G.OverflowHidden, G.Background (G.Rgb 0 0 0)]]
+    [Media.screen @Client.player (videoOf entry) (Media.controls engine @Client.player)]].
+
+# the tags and the description
+details entry =
+  tags = (if entry.tags == Nil then Nil else [UI.hstack { UI.stack | gap = 2, wrap = True }
+    (L.map (fn t -> UI.linkBox { UI.stack | pad = 0 } (searchUrl t) [UI.button { UI.btn | kind = UI.Chip } Nil "#{t}"]) entry.tags)]);
+  desc = (if entry.description == "" then Nil else [UI.card { UI.panel | gap = 2, pad = 4 } [
+    UI.text { UI.txt | pre = True } entry.description]]);
+  L.append tags desc.
+
+# the transcript: every cue a button that plays the video from there
+transcript entry pending =
+  if entry.cues == Nil then (if pending then
+      [UI.text { UI.txt | size = UI.Caption, tone = UI.Faint } "The transcript is being made: it appears here when it is ready."] else Nil)
+  else
+    label = (case Catalogue.shown entry.captions of O.Some c -> c.label | O.None -> "Transcript");
+    [UI.card { UI.panel | gap = 2, pad = 4 } [
+      UI.hstack { UI.stack | gap = 2, align = UI.Baseline } [
+        UI.label { UI.txt | size = UI.Heading } "Transcript",
+        UI.text { UI.txt | size = UI.Caption, tone = UI.Muted } label],
+      UI.vstackWith { UI.stack | gap = 0 } [G.utilities [G.MaxHeight (G.Px 360), G.Overflow G.OverflowAuto]]
+        (L.map (fn c -> case c of (start, _, text) -> cueRow entry.id start text) entry.cues)]].
+
+cueRow : String -> Int -> String -> G.Node .
+cueRow id start text = UI.hstack { UI.stack | gap = 3, align = UI.Baseline } [
+  UI.button { UI.btn | kind = UI.Quiet } [G.send codec (Jump id start), G.Att "aria-label" "Play from {clock start}"] (clock start),
+  UI.label UI.txt text].
+
+# the uploader's own controls: edit the details, retire the video
+owner entry editing confirming notice =
+  if editing then [UI.card { UI.panel | gap = 3, pad = 4, raised = True } [
+    UI.label { UI.txt | size = UI.Heading } "Edit the details",
+    UI.labelled "Title" (UI.input UI.field [G.bind @Acct.etitle]),
+    UI.labelled "Description" (UI.input { UI.field | rows = 5 } [G.bind @Acct.edesc]),
+    UI.labelled "Tags" (UI.input { UI.field | placeholder = "words, separated by spaces or commas" } [G.bind @Acct.etags]),
+    UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
+      UI.button { UI.btn | kind = UI.Primary } [G.sendWith2 codec (SaveEdit entry.id) @Acct.etitle @Acct.edesc] "Save",
+      UI.button { UI.btn | kind = UI.Quiet } [G.send codec CancelEdit] "Cancel",
+      UI.text { UI.txt | tone = UI.Danger } notice]]]
+  else if confirming then [UI.card { UI.panel | gap = 3, pad = 4, raised = True } [
+    UI.label UI.txt "Retire this video? It leaves the site at once: its page, the list and search. Its files are kept on the server.",
+    UI.hstack { UI.stack | gap = 3 } [
+      UI.button { UI.btn | kind = UI.Destructive } [G.send codec (ConfirmRetire entry.id)] "Retire it",
+      UI.button { UI.btn | kind = UI.Quiet } [G.send codec CancelRetire] "Keep it"]]]
+  else [UI.hstack { UI.stack | gap = 2, align = UI.Center, wrap = True } [
+    UI.badge UI.Accent "Your video",
+    UI.button { UI.btn | kind = UI.Pill } [G.send codec (Edit entry.id)] "Edit details",
+    UI.button { UI.btn | kind = UI.Pill } [G.send codec (Retire entry.id)] "Retire",
+    UI.text { UI.txt | tone = UI.Muted } notice]].
 
 missing : String -> String -> G.Node .
 missing who what = frame who [
-  UI.label { UI.txt | size = UI.Title } "Not found",
-  UI.text UI.txt what,
-  UI.link { UI.txt | tone = UI.Accent } "/" "All videos"].
+  empty "Not found" what,
+  UI.link { UI.txt | tone = UI.Accent } "/" "Back to all videos"].
 
-# ---- signing in ------------------------------------------------------------------------
+# ---- search ------------------------------------------------------------------------------------
+
+# `found`: the search's results (search.fpr's Found) with their entries
+search who q found counts = frame who (L.append [
+  UI.hstack { UI.stack | align = UI.Baseline, gap = 3, wrap = True } [
+    heading (if S.trim q == "" then "Search" else "Results for \"{S.trim q}\""),
+    UI.text { UI.txt | tone = UI.Muted } (if S.trim q == "" then "" else if L.length found == 1 then "1 video" else "{L.length found} videos")]]
+  (if S.trim q == "" then [empty "Type in the search box." "Search looks in titles, tags, uploaders, descriptions and what is said in each video. Every word must match; the last may be the start of a word."]
+   else if found == Nil then [empty "Nothing matched." "Every word of the search must appear in a video's title, tags, uploader, description or transcript. Try fewer words."]
+   else L.map (fn r -> case r of (f, entry) -> result f entry (playsIn counts entry.id)) found)).
+
+result f entry count = UI.hstack { UI.stack | gap = 4, align = UI.Start, vary = [UI.OnNarrow [UI.Stacked, UI.GapOf 2]] } [
+  UI.linkBox { UI.stack | pad = 0 } "/watch/{entry.id}" [UI.vstackWith UI.stack [G.utilities [G.Width (G.Px 280), G.FlexShrink 0], G.narrow [G.Width (G.Pct 100)]] [thumb entry True]],
+  UI.vstack { UI.stack | gap = 2, fill = UI.Grow } (L.concat [
+    [UI.linkBox { UI.stack | pad = 0 } "/watch/{entry.id}" [UI.label { UI.txt | size = UI.Heading } entry.title],
+     UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } (byline entry count)],
+    (if entry.tags == Nil then Nil else [UI.label { UI.txt | size = UI.Caption, tone = UI.Accent } (S.join " " (L.map (fn t -> "#{t}") entry.tags))]),
+    L.map (fn h -> hit entry.id h) (L.take 4 f.hits),
+    (if L.length f.hits > 4 then [UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } "and {L.length f.hits - 4} more lines"] else Nil)])].
+
+hit id h =
+  if h.at < 0 then UI.label { UI.txt | tone = UI.Muted } h.snippet
+  else UI.hstack { UI.stack | gap = 2, align = UI.Baseline } [
+    UI.link { UI.txt | size = UI.Caption, tone = UI.Accent, tabular = True, wrap = False } "/watch/{id}?t={h.at / 1000}" (clock h.at),
+    UI.label { UI.txt | tone = UI.Muted } "“{h.snippet}”"].
+
+# ---- signing in and up -----------------------------------------------------------------------
 
 # `notice`: what the last attempt came to ("" before any)
-signin : String -> String -> G.Node .
-signin who notice =
-  if who != "" then frame who [
-    UI.label { UI.txt | size = UI.Title } "Signed in",
+signin : String -> String -> Bool -> G.Node .
+signin who notice registration =
+  if who != "" then frame who [formCard [
+    heading "Signed in",
     UI.text UI.txt "You are signed in as {who}.",
-    UI.link { UI.txt | tone = UI.Accent } "/upload" "Upload a video"]
-  else frame "" [
-    UI.label { UI.txt | size = UI.Title } "Sign in",
-    UI.text { UI.txt | tone = UI.Muted } "Accounts are made on the server: there is no sign-up.",
+    UI.link { UI.txt | tone = UI.Accent } "/upload" "Upload a video"]]
+  else frame "" [formCard [
+    heading "Sign in",
     UI.labelled "Username" (UI.input { UI.field | suggest = "username", caps = False, spell = False } [G.bind @Acct.user]),
     UI.labelled "Password" (UI.input { UI.field | kind = UI.Password, suggest = "current-password" }
       [G.bind @Acct.pw, G.enterWith2 codec SignIn @Acct.user @Acct.pw]),
-    UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
-      UI.button { UI.btn | kind = UI.Primary, tall = True } [G.sendWith2 codec SignIn @Acct.user @Acct.pw] "Sign in",
-      UI.text { UI.txt | tone = UI.Muted } notice]].
+    UI.button { UI.btn | kind = UI.Primary, tall = True } [G.sendWith2 codec SignIn @Acct.user @Acct.pw] "Sign in",
+    UI.text { UI.txt | tone = UI.Warning, hideEmpty = True } notice,
+    (if registration then UI.hstack { UI.stack | gap = 2 } [UI.label { UI.txt | tone = UI.Muted } "New here?",
+       UI.link { UI.txt | tone = UI.Accent } "/register" "Make an account"]
+     else UI.label { UI.txt | tone = UI.Muted } "Accounts are made on the server.")]].
+
+register : String -> String -> Bool -> Int -> G.Node .
+register who notice open minPassword =
+  if who != "" then frame who [formCard [
+    heading "You have an account",
+    UI.text UI.txt "You are signed in as {who}.",
+    UI.link { UI.txt | tone = UI.Accent } "/upload" "Upload a video"]]
+  else if not open then frame "" [formCard [
+    heading "Sign up",
+    UI.label UI.txt "Sign-up is closed on this site: accounts are made on the server.",
+    UI.link { UI.txt | tone = UI.Accent } "/signin" "Sign in"]]
+  else frame "" [formCard [
+    heading "Make an account",
+    UI.label { UI.txt | tone = UI.Muted } "An account lets you upload videos and edit their details.",
+    UI.labelled "Username" (UI.input { UI.field | suggest = "username", caps = False, spell = False,
+      placeholder = "3 to 32 lower-case letters, digits, . _ -" } [G.bind @Acct.user]),
+    UI.labelled "Display name" (UI.input { UI.field | suggest = "nickname", placeholder = "shown on your videos" } [G.bind @Acct.name]),
+    UI.labelled "Password" (UI.input { UI.field | kind = UI.Password, suggest = "new-password", placeholder = "at least {minPassword} characters" } [G.bind @Acct.pw]),
+    UI.labelled "Password again" (UI.input { UI.field | kind = UI.Password, suggest = "new-password" }
+      [G.bind @Acct.pw2, G.enterWith2 codec Register @Acct.pw @Acct.pw2]),
+    UI.button { UI.btn | kind = UI.Primary, tall = True } [G.sendWith2 codec Register @Acct.pw @Acct.pw2] "Make the account",
+    UI.text { UI.txt | tone = UI.Warning, hideEmpty = True } notice,
+    UI.hstack { UI.stack | gap = 2 } [UI.label { UI.txt | tone = UI.Muted } "Have an account?",
+      UI.link { UI.txt | tone = UI.Accent } "/signin" "Sign in"]]].
 
 # ---- uploading -------------------------------------------------------------------------
 
-# a job as the upload page shows it: (title, video ID, state, detail, how many are ahead of it)
-uploadPage : String -> Int -> String -> List (String, String, String, String, Int) -> G.Node .
+# a job as the upload page shows it: (kind, title, video ID, state, detail, how many are ahead of it)
+uploadPage : String -> Int -> String -> List (String, String, String, String, String, Int) -> G.Node .
 uploadPage who maxMb note jobs =
-  if who == "" then frame "" [
-    UI.label { UI.txt | size = UI.Title } "Upload",
+  if who == "" then frame "" [formCard [
+    heading "Upload",
     UI.text UI.txt "Sign in to upload videos.",
-    UI.link { UI.txt | tone = UI.Accent } "/signin" "Sign in"]
-  else frame who (L.append [
-    UI.label { UI.txt | size = UI.Title } "Upload a video",
-    UI.text { UI.txt | tone = UI.Muted }
-      "A video file of up to {maxMb} MB, in any format ffmpeg reads (MP4, MOV, WebM, MKV...). Choosing the file sends it; Upload then publishes it under the title. One video is processed at a time: the others wait their turn.",
-    UI.labelled "Title" (UI.input UI.field [G.bind @Acct.title]),
-    UI.labelled "File" (UI.input UI.field [G.Att "accept" "video/*", G.uploadWith codec (Picked "")]),
-    UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
-      UI.button { UI.btn | kind = UI.Primary, tall = True } [G.sendWith codec Upload @Acct.title] "Upload",
-      UI.text { UI.txt | tone = UI.Muted } note]]
-    (if jobs == Nil then Nil else [
-      UI.label { UI.txt | size = UI.Heading } "Your uploads",
-      UI.vstack { UI.stack | gap = 2 } (L.map jobRow jobs)])).
+    UI.hstack { UI.stack | gap = 3 } [
+      UI.link { UI.txt | tone = UI.Accent } "/signin" "Sign in",
+      UI.link { UI.txt | tone = UI.Accent } "/register" "Make an account"]]]
+  else frame who [
+    UI.hstack { UI.stack | gap = 5, align = UI.Start, vary = [UI.OnNarrow [UI.Stacked, UI.GapOf 4]] } [
+      UI.vstack { UI.stack | fill = UI.Grow } [UI.card { UI.panel | gap = 4, pad = 5, raised = True } [
+        heading "Upload a video",
+        UI.text { UI.txt | tone = UI.Muted }
+          "A video file of up to {maxMb} MB, in any format ffmpeg reads (MP4, MOV, WebM, MKV...). Choosing the file sends it; Publish then puts it on the site.",
+        UI.labelled "1. The file" (UI.input UI.field [G.Att "accept" "video/*", G.uploadWith codec (Picked "")]),
+        UI.labelled "2. Title" (UI.input UI.field [G.bind @Acct.title]),
+        UI.labelled "Description (optional)" (UI.input { UI.field | rows = 4, placeholder = "What is it about? Search reads this." } [G.bind @Acct.desc]),
+        UI.labelled "Tags (optional)" (UI.input { UI.field | placeholder = "words, separated by spaces or commas" } [G.bind @Acct.tags]),
+        UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
+          UI.button { UI.btn | kind = UI.Primary, tall = True } [G.sendWith2 codec Upload @Acct.title @Acct.desc] "Publish",
+          UI.text { UI.txt | tone = UI.Muted } note]]],
+      UI.vstackWith { UI.stack | gap = 3 } [G.utilities [G.Width (G.Px 380), G.FlexShrink 0], G.narrow [G.Width (G.Pct 100)]] (
+        UI.label { UI.txt | size = UI.Overline, tone = UI.Muted } "Your uploads" ::
+        (if jobs == Nil then [UI.label { UI.txt | tone = UI.Faint } "Nothing yet. One video is processed at a time; the others wait their turn, and each gets a transcript after."]
+         else L.map jobRow (L.reverse jobs)))]].
 
-jobRow : (String, String, String, String, Int) -> G.Node .
-jobRow j = case j of (title, id, state, detail, ahead) ->
-  UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
-    UI.text { UI.txt | size = UI.Strong } title,
-    (if state == "done" then UI.link { UI.txt | tone = UI.Accent } "/watch/{id}" "Done: watch it"
-     else if state == "failed" then UI.text { UI.txt | tone = UI.Danger } "Failed: {detail}"
-     else if state == "processing" then UI.text { UI.txt | tone = UI.Muted } "Processing: {detail}"
-     else UI.text { UI.txt | tone = UI.Muted } (if ahead == 0 then "Queued: next" else "Queued: {ahead} ahead of it"))].
+jobRow : (String, String, String, String, String, Int) -> G.Node .
+jobRow j = case j of (kind, title, id, state, detail, ahead) ->
+  UI.card { UI.panel | gap = 1, pad = 3 } [
+    UI.hstack { UI.stack | gap = 2, align = UI.Center } [
+      UI.label { UI.txt | size = UI.Strong, fill = UI.Grow } title,
+      (if state == "done" then UI.badge UI.Success "done" else if state == "failed" then UI.badge UI.Danger "failed"
+       else if state == "processing" then UI.badge UI.Accent "working" else UI.badge UI.Muted "queued")],
+    UI.text { UI.txt | size = UI.Caption, tone = (if state == "failed" then UI.Danger else UI.Muted) }
+      "{(if kind == "transcribe" then "Transcript: " else "")}{jobText kind state detail ahead}",
+    (if state == "done" then UI.link { UI.txt | size = UI.Caption, tone = UI.Accent } "/watch/{id}" "Watch it" else UI.none Unit)].
+
+jobText : String -> String -> String -> Int -> String .
+jobText kind state detail ahead =
+  if state == "done" then (if kind == "transcribe" then "ready" else "published")
+  else if state == "failed" or state == "processing" then detail
+  else if ahead == 0 then "next" else "{ahead} ahead of it".
 
 # what the server puts in a page's account state: the device's token after a
-# sign-in ("" after a sign-out), the password field emptied; the title emptied
+# sign-in ("" after a sign-out), the password fields emptied
 remember : String -> List (String, String) .
-remember token = [G.assign @Acct.tok token, G.assign @Acct.pw ""].
+remember token = [G.assign @Acct.tok token, G.assign @Acct.pw "", G.assign @Acct.pw2 ""].
 
-clearTitle : List (String, String) .
-clearTitle = [G.assign @Acct.title ""].
+# the upload form emptied
+details3 : String -> String -> String -> List (String, String) .
+details3 title desc tags = [G.assign @Acct.title title, G.assign @Acct.desc desc, G.assign @Acct.tags tags].
+
+# the edit form filled
+editing3 : String -> String -> String -> List (String, String) .
+editing3 title desc tags = [G.assign @Acct.etitle title, G.assign @Acct.edesc desc, G.assign @Acct.etags tags].
+
+searchBox : String -> List (String, String) .
+searchBox q = [G.assign @Acct.q q].

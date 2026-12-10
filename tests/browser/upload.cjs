@@ -16,8 +16,8 @@
 //     (the device's token in localStorage);
 //   - a file over the cap is refused, naming the cap;
 //   - a file that is not a video fails with ffprobe's reason;
-//   - the video: chosen, given a title, Upload; the page shows it queued or
-//     processing, then Done with a link to /watch/ID; the watch page and the
+//   - the video: chosen, given a title, Publish; the page shows it queued or
+//     working, then done with a Watch it link to /watch/ID; the watch page and the
 //     index show it with the display name;
 //   - Sign out, and a reload stays signed out.
 
@@ -34,7 +34,7 @@ const NOBODY = `nobody-${Date.now()}`;
 const TITLE = `Upload check ${Date.now()}`;
 const pass = (what) => console.log('PASS ' + what);
 const text = (page) => page.evaluate(() => document.body.innerText);
-const waitText = (page, re, timeout) => page.waitForFunction((src) => new RegExp(src).test(document.body.innerText), re.source, { timeout: timeout || 15000, polling: 50 })
+const waitText = (page, re, timeout) => page.waitForFunction((src) => new RegExp(src[0], src[1]).test(document.body.innerText), [re.source, re.flags], { timeout: timeout || 15000, polling: 50 })
   .catch(async () => { throw new Error(`the page never said ${re}; it says:\n${await text(page)}`); });
 
 async function open(browser) {
@@ -111,33 +111,33 @@ async function main() {
     fs.writeFileSync(junk, 'this is not a video\n'.repeat(100));
     await page.setInputFiles('input[type="file"]', junk);
     await waitText(page, /is here: give it a title/);
-    await page.fill('input:not([type]), input[type="text"]', `${TITLE} junk`);
-    await page.click('button:has-text("Upload")');
-    await waitText(page, /Failed: not a video/, 30000);
-    pass(`a file that is not a video fails: "${(await text(page)).match(/Failed: [^\n]*/)[0]}"`);
+    await page.locator('label:has-text("Title") input').fill(`${TITLE} junk`);
+    await page.click('button:has-text("Publish")');
+    await waitText(page, /failed\s+not a video/i, 30000);
+    pass(`a file that is not a video fails: "${(await text(page)).match(/not a video[^\n]*/)[0]}"`);
 
     // the video
     t0 = Date.now();
     await page.setInputFiles('input[type="file"]', VIDEO_FILE);
     await waitText(page, /is here: give it a title/, 30000);
     step('file chosen to received', Date.now() - t0);
-    await page.fill('input:not([type]), input[type="text"]', TITLE);
+    await page.locator('label:has-text("Title") input').fill(TITLE);
     const t1 = Date.now();
-    await page.click('button:has-text("Upload")');
-    await waitText(page, /Queued|Processing/, 10000);
+    await page.click('button:has-text("Publish")');
+    await waitText(page, /queued|working/i, 10000);
     const seen = new Set();
     const watcher = setInterval(async () => {
-      try { const m = (await text(page)).match(/(Queued|Processing): [^\n]*/); if (m) seen.add(m[0]); } catch (e) {}
+      try { const m = (await text(page)).match(/(queued|working)\s*\n[^\n]*/i); if (m) seen.add(m[0].replace(/\s*\n/, ': ')); } catch (e) {}
     }, 100);
-    await page.waitForSelector('a:has-text("Done: watch it")', { timeout: 180000 });
+    await page.waitForSelector('a:has-text("Watch it")', { timeout: 180000 });
     clearInterval(watcher);
     step('Upload pressed to Done', Date.now() - t1);
-    const href = await page.getAttribute('a:has-text("Done: watch it")', 'href');
+    const href = await page.locator('a:has-text("Watch it")').first().getAttribute('href');
     assert.match(href, /^\/watch\/upload-check-\d+$/, 'the ID is the title\'s slug');
     pass(`uploaded: Done in ${results.steps[2].ms} ms after Upload (states seen: ${[...seen].join('; ') || 'none between polls'}), linked to ${href}`);
     results.states = [...seen];
 
-    await page.click('a:has-text("Done: watch it")');
+    await page.locator('a:has-text("Watch it")').first().click();
     await page.waitForFunction((h) => location.pathname === h, href, { timeout: 10000 });
     await waitText(page, new RegExp(`${NAME} · 0 plays`));
     assert.ok((await text(page)).includes(TITLE), 'the watch page has the title');

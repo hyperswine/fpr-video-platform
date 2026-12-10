@@ -10,8 +10,9 @@
 # random salt, 32 bytes, at the iteration count the line names, so the count
 # can be raised later without breaking older lines. The server reads the file
 # again for every sign-in, so `vp user add` and `vp user passwd` take effect
-# at once, without a restart. There is no sign-up: accounts are made on the
-# server.
+# at once, without a restart. Accounts are made on the server (`vp user add`)
+# or by signing up at /register (app.fpr), which appends the same line;
+# `signupProblem` is the form's rules, a little stricter than the server's.
 #
 # SIGN-INS are ROOT/signins.jsonl (std/journal), written only by the server:
 #
@@ -66,6 +67,21 @@ alnum c = (c >= 97 and c <= 122) or (c >= 48 and c <= 57).
 # a display name: not empty, no control characters
 validName : String -> Bool .
 validName n = strlen (S.trim n) > 0 and S.allChars (fn c -> c >= 32 and c != 127) n.
+
+# what is wrong with a sign-up, in words ("" when nothing is): the username
+# as validUsername, 3 to 32 bytes long (it is shown in the header and on
+# every video); a display name; a password of at least `minPassword` bytes,
+# not the username, typed the same twice
+signupProblem : Int -> String -> String -> String -> String -> String .
+signupProblem minPassword username name password again =
+  if strlen username < 3 or strlen username > 32 then "A username is 3 to 32 characters long."
+  else if not (validUsername username) then "A username is lower-case letters, digits, '.', '_' and '-', starting with a letter or digit."
+  else if not (validName name) then "Give a display name: it is shown on your videos."
+  else if strlen (S.trim name) > 64 then "A display name is at most 64 characters long."
+  else if strlen password < minPassword then "A password is at least {minPassword} characters long."
+  else if password == username then "The password cannot be the username."
+  else if password != again then "The two passwords are not the same."
+  else "".
 
 # ---- randomness ---------------------------------------------------------------------
 

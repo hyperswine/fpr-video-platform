@@ -1,0 +1,104 @@
+# transcribe.fpr -- a machine transcript for a published video (the draft
+# amendment, docs/2026-12-10-CONTENT-SEARCH-AND-SERVER-MEDIA.md, section C),
+# done by `vp` as its own process, like an ingest:
+#
+#   vp transcribe --root=R --id=ID --whisper=whisper-cli --model=FILE
+#                 [--vad-model=FILE] [--ffmpeg=ffmpeg] [--status=FILE] [--limit-s=1800]
+#
+# Steps (the status file as ingest.fpr writes it: "stage TEXT", then
+# "done ID" or "failed REASON"):
+#
+#   1. the pointer must name a progressive MP4; a video whose source had no
+#      sound gets "transcript": "none" and nothing else;
+#   2. ffmpeg decodes the MP4's sound to 16 kHz mono PCM (the engine's input);
+#   3. whisper.cpp's CLI transcribes it, detecting the language, with
+#      voice-activity detection when a VAD model is named (so silence and
+#      music are not transcribed), writing WebVTT and JSON;
+#   4. the cues are tidied (vtt.fpr: empty and repeated cues dropped, times
+#      inside the video), stored as an object, and named in the pointer as a
+#      caption with source "machine", labelled "auto-generated". A transcript
+#      with no cues records "transcript": "none".
+#
+# The engine is a program started with an argument list, so another one with
+# the same contract (16 kHz mono in; WebVTT and a detected language out) can
+# replace it.
+
+Store = use "store".
+Catalogue = use "catalogue".
+Ingest = use "ingest".
+Vtt = use "vtt".
+F = use "std/file".
+J = use "std/jsondoc".
+P = use "std/path".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+
+Job = Record { root : String, id : String, ffmpeg : String, whisper : String, model : String, vad : String,
+  status : String, limitMs : Int, keepWork : Bool }.
+
+next : Result a String -> (a -> Result b String) -> Result b String .
+next r f = case r of Ok v -> f v | Err why -> Err why.
+
+stage : Job -> String -> Result Unit String .
+stage job text = _ = Ingest.say job.status "stage {text}"; Ok Unit.
+
+# the name of a language Whisper detects, for the caption's label
+languageName : String -> String .
+languageName code = case L.find (fn p -> case p of (c, _) -> c == code)
+    [("en", "English"), ("es", "Spanish"), ("fr", "French"), ("de", "German"), ("it", "Italian"), ("pt", "Portuguese"),
+     ("nl", "Dutch"), ("sv", "Swedish"), ("pl", "Polish"), ("ru", "Russian"), ("uk", "Ukrainian"), ("tr", "Turkish"),
+     ("ar", "Arabic"), ("hi", "Hindi"), ("ja", "Japanese"), ("ko", "Korean"), ("zh", "Chinese"), ("vi", "Vietnamese"),
+     ("id", "Indonesian"), ("th", "Thai")] of
+    O.Some (_, name) -> name
+  | O.None -> if code == "" then "Transcript" else code.
+
+# the language whisper.cpp's JSON names ("" when it does not)
+languageIn : String -> String .
+languageIn json = case J.parse json of
+    Ok doc -> (case J.path ["result", "language"] doc of Ok (J.JStr l) -> l | _ -> "")
+  | Err _ -> "".
+
+work : Job -> String -> Result String String .
+work job dir = case Catalogue.pointerText job.root job.id of
+    O.None -> Err "there is no video called {job.id}"
+  | O.Some json ->
+      entry = Catalogue.entryOf job.id json 0 "";
+      if not entry.audio then next (Catalogue.withCaption job.root job.id "" "" "" "none") (fn _ -> Ok job.id)
+      else if not (Store.validHash entry.progressive) then Err "the video has no progressive MP4 to take the sound from"
+      else
+      next (case Store.open job.root of Ok s -> Ok s | Err why -> Err why) (fn store ->
+      next (case F.create dir of Ok _ -> Ok Unit | Err why -> Err "cannot create {dir}: {why}") (fn _ ->
+      next (stage job "decoding the sound") (fn _ ->
+      decoded = Ingest.runTool job.limitMs [job.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+          "-i", Store.objectPath store entry.progressive, "-map", "0:a:0?", "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "{dir}/sound.wav"];
+      # a pointer older than the "audio" field may name an MP4 with no sound
+      silent = (case decoded of Err why -> S.contains "does not contain any stream" why | Ok _ -> False);
+      if silent then next (Catalogue.withCaption job.root job.id "" "" "" "none") (fn _ -> Ok job.id)
+      else
+      next decoded (fn _ ->
+      next (stage job "transcribing {Ingest.seconds entry.duration} s of sound") (fn _ ->
+      next (Ingest.runTool job.limitMs (L.concat [[job.whisper, "-m", job.model, "-f", "{dir}/sound.wav", "-l", "auto",
+          "-ovtt", "-oj", "-of", "{dir}/out", "-np"], (if job.vad == "" then Nil else ["--vad", "-vm", job.vad])])) (fn _ ->
+      next (case F.readText "{dir}/out.vtt" of Ok t -> Ok t | Err why -> Err "the engine wrote no WebVTT: {why}") (fn vttText ->
+      next (Vtt.parse vttText) (fn cues0 ->
+        cues = Vtt.tidy entry.duration cues0;
+        lang = languageIn (case F.readText "{dir}/out.json" of Ok t -> t | Err _ -> "");
+        if cues == Nil then next (Catalogue.withCaption job.root job.id "" "" "" "none") (fn _ -> Ok job.id)
+        else
+        next (stage job "storing the transcript ({L.length cues} cues)") (fn _ ->
+        next (case F.writeText "{dir}/transcript.vtt" (Vtt.render cues) of Ok _ -> Ok Unit | Err why -> Err "cannot write {dir}/transcript.vtt: {why}") (fn _ ->
+        next (case Store.putFile store O.None "{dir}/transcript.vtt" of Ok h -> Ok h | Err why -> Err "cannot store the transcript: {why}") (fn h ->
+        next (Catalogue.withCaption job.root job.id h (if lang == "" then "und" else lang)
+            "{languageName lang} (auto-generated)" "machine") (fn _ -> Ok job.id)))))))))))).
+
+# transcribe the job's video; the status file ends with "done ID" or "failed REASON",
+# and a failure is also recorded in the pointer, so it is not tried again on its own
+run : Job -> Result String String .
+run job =
+  dir = P.join (P.join job.root "tmp") "transcribe-{job.id}-{Sys.timeUs Unit}";
+  result = work job dir;
+  _ = (if job.keepWork then Ok Unit else F.removeAll dir);
+  _ = (case result of Err why -> Catalogue.withCaption job.root job.id "" "" "" "failed: {why}" | Ok _ -> Ok Unit);
+  _ = Ingest.say job.status (case result of Ok id -> "done {id}" | Err why -> "failed {why}");
+  result.

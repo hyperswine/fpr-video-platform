@@ -5,7 +5,8 @@ profile extbase.
 #   - route handlers in front (serve.fpr): /o/<hash> objects from the store,
 #     /v/<id> pointers, /health;
 #   - the pages behind them (pages.fpr), each an address: `/` the list of
-#     videos, `/watch/<id>` a video, `/signin` and `/upload`. A session per
+#     videos, `/watch/<id>` a video, `/search?q=`, `/signin`, `/register`
+#     and `/upload`. A session per
 #     viewer (D4) renders its own page; links between pages keep the document
 #     (std/live's routes);
 #   - the player is std/media's engine, configured here: this application's
@@ -13,11 +14,13 @@ profile extbase.
 #     src/abr.fpr builds and the page evaluates (D1 B).
 #
 # THE MODEL is the catalogue (read from the pointers at start and every
-# `rescanMs` after, so a new video shows up without a restart), what each
+# `rescanMs` after, so a new video shows up without a restart) and its search
+# index (search.fpr, rebuilt with it), what each
 # session is looking at and who it is signed in as, how many sessions have
 # played each video (in memory), the signed-in devices (folded from
 # ROOT/signins.jsonl at start, appended to in the turn that signs one in or
-# out), the failed sign-ins of the last `lockout-s` seconds, and the uploads.
+# out), the failed sign-ins of the last `lockout-s` seconds, the sign-ups of
+# the last hour, and the jobs (uploads and transcripts).
 #
 # SIGNING IN (accounts.fpr has the formats and the brake). The form's
 # SignIn is checked off the register's turn (Live.Run): the accounts file is
@@ -29,10 +32,38 @@ profile extbase.
 # localStorage; a page that opens with a token mirrors it (Mirror) and is
 # signed in by it (Resumed), so staying signed in survives a reload.
 #
+# SIGNING UP (/register, when --registration=open). The form's names come
+# mirrored and its passwords as the message's arguments. Because the mirror
+# runs every 300 ms, a form's message is acted on `dueMs` later (Due), when
+# the fields typed just before the press have arrived; the same holds for
+# Upload's tags and an edit's tags. The account is made off the turn
+# (accounts.fpr's add: the file read again, the name checked, PBKDF2) and the
+# new account is signed in as a sign-in would be. Brakes: a username being
+# made is reserved until its answer comes; at most `signups-per-hour` accounts
+# are made in any hour, site-wide; each account may start `uploads-per-day`
+# uploads in any 24 hours (counted in memory, so a restart forgets them).
+#
+# SEARCH (search.fpr). The search box's Enter moves the page to
+# /search?q=WORDS; on that page the results follow the box as it is typed
+# (the mirrored query). A transcript line, on a watch page or in a result,
+# plays the video from there: from a watch page through the session (Jump:
+# play if it is not playing, then seek once the engine reports it has begun),
+# from a result through ?t=, which waits for the viewer to press play.
+#
+# EDITING AND RETIRING. A video's uploader (the pointer's account) can change
+# its title, description and tags, and retire it (catalogue.fpr: the pointer
+# moves to ROOT/retired/, the objects stay). Both are checked in the turn and
+# written off it; the catalogue is read again after.
+#
+# TRANSCRIPTS (transcribe.fpr). With --whisper and --whisper-model, every new
+# video gets a transcript job after its ingest, and at start every video
+# whose pointer has no transcript state gets one. The jobs share the uploads'
+# queue: one process at a time.
+#
 # UPLOADING. The file picker sends the file as soon as it is chosen (std/view's
 # uploadWith: "name:base64" in one WebSocket message). It is refused over the
 # size cap, else written as it came (base64) to ROOT/tmp in the turn
-# (Live.WriteFile). Upload then queues a job: the video ID is the title's slug,
+# (Live.WriteFile). Publish (the Upload message) then queues a job: the video ID is the title's slug,
 # made unique. One job runs at a time, as its own process, `vp ingest
 # --base64` (ingest.fpr), started through /bin/sh so it runs in the
 # background: a child run with std/proc would block this process's scheduler
@@ -57,6 +88,7 @@ Serve = use "serve".
 Catalogue = use "catalogue".
 Accounts = use "accounts".
 Ingest = use "ingest".
+Search = use "search".
 L = use "std/list".
 S = use "std/string".
 O = use "std/option".
@@ -69,25 +101,35 @@ uploadCeiling : Int .
 uploadCeiling = (16777216 - 4096) / 4 * 3.
 
 # what a session shows and who it is: its page, whether it has counted a play
-# there; the account (username and display name, "" when signed out), the
-# token it holds or last tried, the sign-in form's notice and whether a check
-# is under way; the file it has sent and not yet published (key 0: none)
-Seen = Record { page : Pages.Page, counted : Bool, user : String, name : String, tried : String,
-  notice : String, pending : Bool, staged : Int, stagedName : String, note : String }.
+# there, the player's last state and a seek waiting for it to begin (-1:
+# none); the account (username and display name, "" when signed out), the
+# token it holds or last tried, the account pages' notice and whether a check
+# is under way; the file it has sent and not yet published (key 0: none);
+# the fields its page mirrors (the forms' names, description and tags, the
+# search box); the video whose details it is editing or retiring
+Seen = Record { page : Pages.Page, counted : Bool, state : String, seek : Int,
+  user : String, name : String, tried : String, notice : String, pending : Bool,
+  staged : Int, stagedName : String, note : String,
+  fUser : String, fName : String, fTags : String, fETags : String, q : String, editing : String, retiring : String }.
 
-# an upload: its key (its files are ROOT/tmp/upload-KEY.*), whose, the title and
-# video ID, the state ("queued", "processing", "done", "failed"), the detail
-# (the ingest's stage, or why it failed) and when it started processing
-Job = Record { key : Int, account : String, uploader : String, title : String, id : String,
-  state : String, detail : String, started : Int }.
+# a job: its key (its files are ROOT/tmp/upload-KEY.*), its kind ("ingest" or
+# "transcribe"), whose, the title, video ID, description and tags, the state
+# ("queued", "processing", "done", "failed"), the detail (the stage, or why it
+# failed), when it was queued and when it started processing
+Job = Record { key : Int, kind : String, account : String, uploader : String, title : String, id : String,
+  description : String, tags : List String, state : String, detail : String, queued : Int, started : Int }.
 
 codec = Pages.codec.
 
 rescanMs = 5000.
 
+# how long a form's message waits for the fields mirrored just before it
+dueMs = 450.
+
 fresh : Seen .
-fresh = { page = Pages.Index, counted = False, user = "", name = "", tried = "",
-  notice = "", pending = False, staged = 0, stagedName = "", note = "" }.
+fresh = { page = Pages.Index, counted = False, state = "", seek = 0 - 1,
+  user = "", name = "", tried = "", notice = "", pending = False, staged = 0, stagedName = "", note = "",
+  fUser = "", fName = "", fTags = "", fETags = "", q = "", editing = "", retiring = "" }.
 
 seenOf sid m = case L.find (fn e -> case e of (s, _) -> s == sid) m.sessions of
     O.Some (_, v) -> v
@@ -99,12 +141,36 @@ playsOf id m = case L.find (fn e -> case e of (k, _) -> k == id) m.plays of O.So
 
 countPlay id m = { m | plays = (id, playsOf id m + 1) :: L.filter (fn e -> case e of (k, _) -> k != id) m.plays }.
 
-# a transition the session heard: the first Playing on a watch page is a play
+# the catalogue and its search index, from what was read on disk
+withVideos raw m =
+  videos = Catalogue.entries raw;
+  { m | videos = videos, docs = L.map (fn v -> Search.doc v.id v.published v.title v.tags v.uploader v.description v.cues) videos }.
+
+# ---- the player ---------------------------------------------------------------------------
+
+# a transition the session heard: the first Playing on a watch page is a play;
+# a seek waiting for the player to begin is sent once it has
 heard sid id state m =
   v = seenOf sid m;
   case v.page of
-    Pages.Watch here -> if here == id and state == "Playing" and not v.counted then countPlay id (put sid { v | counted = True } m) else m
-  | _ -> m.
+    Pages.Watch here -> if here != id then (m, Nil)
+      else
+        m2 = (if state == "Playing" and not v.counted then countPlay id m else m);
+        v2 = { v | state = state, counted = v.counted or state == "Playing" };
+        begun = state == "Buffering" or state == "Playing" or state == "Paused";
+        if v.seek >= 0 and begun then (put sid { v2 | seek = 0 - 1 } m2, [Live.Emit sid "media" (Media.order id (Media.SeekTo v.seek))])
+        else (put sid v2 m2, Nil)
+  | _ -> (m, Nil).
+
+# a transcript line pressed: seek there, or play first and seek once it begins
+jump sid id ms m =
+  v = seenOf sid m;
+  idle = v.state == "" or v.state == "Idle" or v.state == "Error";
+  case v.page of
+    Pages.Watch here -> if here != id then (m, Nil)
+      else if idle then (put sid { v | seek = ms } m, [Live.Emit sid "media" (Media.order id Media.Play)])
+      else (m, [Live.Emit sid "media" (Media.order id (Media.SeekTo ms))])
+  | _ -> (m, Nil).
 
 # ---- files -------------------------------------------------------------------------------
 
@@ -115,6 +181,21 @@ tmpFile root key ext = P.join (P.join root "tmp") "upload-{key}.{ext}".
 cleanUp root key = Live.Run (fn u ->
   _ = L.each (fn ext -> F.remove (tmpFile root key ext)) ["b64", "status", "status.part", "log"];
   Pages.Noted "").
+
+# ---- arriving -----------------------------------------------------------------------------
+
+arrive sid url m =
+  v = seenOf sid m;
+  page = Pages.pageAt url;
+  v2 = { v | page = page, counted = False, state = "", seek = (case page of Pages.Watch _ -> Pages.startOf url | _ -> 0 - 1),
+    editing = "", retiring = "", notice = (if v.pending then v.notice else ""),
+    note = (case page of Pages.UploadPage -> v.note | _ -> v.note) };
+  case page of
+    Pages.Search q -> (put sid { v2 | q = q } m, [Live.setClient sid (Pages.searchBox q)])
+  | _ -> (put sid v2 m, Nil).
+
+# the search box's Enter
+find sid q m = (m, [Live.Visit sid (Pages.searchUrl (S.trim q))]).
 
 # ---- signing in ----------------------------------------------------------------------------
 
@@ -140,25 +221,30 @@ verify cfg sid user password = case Accounts.load cfg.root of
         Ok token -> Pages.Verified sid user a.name a.salt token
       | Err _ -> Pages.Verified sid user "" "" "")).
 
-
 verified cfg sid user name salt token m =
   v = seenOf sid m;
   now = Clock.now Unit;
   if name == "" then
     (put sid { v | pending = False, notice = "Wrong username or password." } { m | fails = Accounts.fail (brakeOf cfg) now user sid m.fails }, Nil)
-  else
-    device = { token = Accounts.tokenHash token, username = user, salt = salt, at = now };
-    (put sid { v | pending = False, notice = "", user = user, name = name, tried = token } { m | devices = device :: m.devices },
-     L.append [Live.Append m.journal [Accounts.inLine device] journaled, Live.setClient sid (Pages.remember token)]
-       (case v.page of Pages.SignInPage -> [Live.Visit sid "/upload"] | _ -> Nil)).
+  else signedIn sid user name salt token v.page m.
+
+# a device signed in: its line in the journal, its token in the page; from the
+# account pages, on to /upload
+signedIn sid user name salt token page m =
+  v = seenOf sid m;
+  device = { token = Accounts.tokenHash token, username = user, salt = salt, at = Clock.now Unit };
+  (put sid { v | pending = False, notice = "", user = user, name = name, tried = token } { m | devices = device :: m.devices },
+   L.append [Live.Append m.journal [Accounts.inLine device] journaled, Live.setClient sid (Pages.remember token)]
+     (case page of Pages.SignInPage -> [Live.Visit sid "/upload"] | Pages.RegisterPage -> [Live.Visit sid "/upload"] | _ -> Nil)).
 
 journaled r = case r of Ok _ -> Pages.Noted "" | Err why -> Pages.Noted "the sign-in journal: {why}".
 
-# the page's account state: a page that is signed out but holds a token it has
-# not tried yet is checked against the devices, off the turn
+# the page's mirrored fields; a page that is signed out but holds a token it
+# has not tried yet is checked against the devices, off the turn
 mirror cfg sid c m =
-  v = seenOf sid m;
-  if v.user != "" or c.tok == "" or c.tok == v.tried then (m, Nil)
+  v0 = seenOf sid m;
+  v = { v0 | fUser = c.user, fName = c.name, fTags = c.tags, fETags = c.etags, q = (case v0.page of Pages.Search _ -> c.q | _ -> v0.q) };
+  if v.user != "" or c.tok == "" or c.tok == v.tried then (put sid v m, Nil)
   else
     devices = m.devices;
     now = Clock.now Unit;
@@ -179,10 +265,46 @@ signOut sid m =
   if v.user == "" then (m, Nil)
   else
     h = Accounts.tokenHash v.tried;
-    (put sid { v | user = "", name = "", tried = "", staged = 0, stagedName = "", note = "" }
+    (put sid { v | user = "", name = "", tried = "", staged = 0, stagedName = "", note = "", editing = "", retiring = "" }
        { m | devices = L.filter (fn d -> d.token != h) m.devices },
      L.append [Live.Append m.journal [Accounts.outLine h (Clock.now Unit)] journaled, Live.setClient sid (Pages.remember "")]
        (case v.page of Pages.UploadPage -> [Live.Visit sid "/"] | _ -> Nil)).
+
+# ---- signing up ----------------------------------------------------------------------------
+
+# the sign-ups inside the last hour
+recentSignups now m = L.filter (fn t -> t > now - 3600) m.signups.
+
+register cfg sid password again m =
+  v = seenOf sid m;
+  user = S.toLower (S.trim v.fUser);
+  name = S.trim v.fName;
+  now = Clock.now Unit;
+  recent = recentSignups now m;
+  problem = Accounts.signupProblem cfg.minPassword user name password again;
+  if v.user != "" or v.pending then (m, Nil)
+  else if not cfg.registration then (put sid { v | notice = "Sign-up is closed on this site." } m, Nil)
+  else if problem != "" then (put sid { v | notice = problem } m, Nil)
+  else if L.member user m.reserved then (put sid { v | notice = "That username is taken." } m, Nil)
+  else if L.length recent >= cfg.signupsPerHour then
+    wait = (L.fold (fn a t -> if t < a then t else a) now recent) + 3600 - now;
+    (put sid { v | notice = "Many accounts were made in the last hour: try again in {Accounts.waitText wait}." } m, Nil)
+  else (put sid { v | pending = True, notice = "Making the account..." } { m | reserved = user :: m.reserved },
+    [Live.Run (fn u -> (case Accounts.add cfg.root user name password cfg.iterations now of
+        Err why -> Pages.Registered sid user "" "" "" why
+      | Ok a -> (case Accounts.randomHex 32 of
+          Ok token -> Pages.Registered sid user a.name a.salt token ""
+        | Err why -> Pages.Registered sid user "" "" "" why)))]).
+
+registered cfg sid user name salt token why m =
+  v = seenOf sid m;
+  m2 = { m | reserved = L.filter (fn r -> r != user) m.reserved };
+  if why != "" then
+    (put sid { v | pending = False,
+       notice = (if S.startsWith "there is already an account" why then "That username is taken." else "The account could not be made: {why}") } m2, Nil)
+  else
+    (m3, cmds) = signedIn sid user name salt token v.page { m2 | signups = Clock.now Unit :: recentSignups (Clock.now Unit) m2 };
+    (m3, L.append cmds [Live.Run (fn u -> _ = Sys.stderr "vp: {user} signed up\n"; Pages.Noted "")]).
 
 # ---- uploading -------------------------------------------------------------------------------
 
@@ -224,26 +346,44 @@ stored cfg sid key name bytes why m =
   v = seenOf sid m;
   if why != "" then (put sid { v | note = "The file could not be kept: {why}" } m, [cleanUp cfg.root key])
   else if v.user == "" then (m, [cleanUp cfg.root key])
-  else (put sid { v | staged = key, stagedName = name, note = "{name} ({megabytes bytes}) is here: give it a title and press Upload." } m, Nil).
+  else (put sid { v | staged = key, stagedName = name, note = "{name} ({megabytes bytes}) is here: give it a title and press Publish." } m, Nil).
 
 # is a video ID in use: a video, a pointer on disk, or a job's
-taken cfg m id = L.any (fn e -> e.id == id) m.videos or L.any (fn j -> j.id == id and j.state != "failed") m.jobs
+taken cfg m id = L.any (fn e -> e.id == id) m.videos or L.any (fn j -> j.kind == "ingest" and j.id == id and j.state != "failed") m.jobs
   or F.exists (Catalogue.pointerPath cfg.root id).
 
-upload cfg sid title0 m =
+# the uploads an account started in the last 24 hours
+uploadsToday account now m = L.count (fn j -> j.kind == "ingest" and j.account == account and j.queued > now - 86400) m.jobs.
+
+upload cfg sid title0 desc0 m =
   v = seenOf sid m;
   title = S.trim title0;
+  desc = S.trim desc0;
+  now = Clock.now Unit;
   if v.user == "" then (m, Nil)
   else if v.staged == 0 then (put sid { v | note = "Choose a file first." } m, Nil)
   else if title == "" then (put sid { v | note = "Give the video a title." } m, Nil)
   else if not (Accounts.validName title) then (put sid { v | note = "A title cannot hold control characters." } m, Nil)
-  else
-    job = { key = v.staged, account = v.user, uploader = v.name, title = title,
-            id = Ingest.uniqueId (taken cfg m) title, state = "queued", detail = "", started = 0 };
-    (m2, cmds) = startNext cfg (put sid { v | staged = 0, stagedName = "", note = "" } { m | jobs = L.append m.jobs [job] });
-    (m2, Live.setClient sid Pages.clearTitle :: cmds).
+  else if uploadsToday v.user now m >= cfg.uploadsPerDay then
+    (put sid { v | note = "An account may upload {cfg.uploadsPerDay} videos a day: try again tomorrow." } m, Nil)
+  else case Ingest.tagsOf v.fTags of
+    Err why -> (put sid { v | note = why } m, Nil)
+  | Ok tags ->
+      job = { key = v.staged, kind = "ingest", account = v.user, uploader = v.name, title = title,
+              id = Ingest.uniqueId (taken cfg m) title, description = desc, tags = tags,
+              state = "queued", detail = "", queued = now, started = 0 };
+      (m2, cmds) = startNext cfg (put sid { v | staged = 0, stagedName = "", note = "" } { m | jobs = L.append m.jobs [job] });
+      (m2, Live.setClient sid (Pages.details3 "" "" "") :: cmds).
 
 setJob key f m = { m | jobs = L.map (fn j -> if j.key == key then f j else j) m.jobs }.
+
+# a transcript job for a video
+transcriptJob m entryId account uploader title = { key = m.nextKey, kind = "transcribe", account = account, uploader = uploader,
+  title = title, id = entryId, description = "", tags = Nil, state = "queued", detail = "", queued = Clock.now Unit, started = 0 }.
+
+queueTranscript cfg id account uploader title m =
+  if cfg.whisper == "" or L.any (fn j -> j.kind == "transcribe" and j.id == id and (j.state == "queued" or j.state == "processing")) m.jobs then m
+  else { m | jobs = L.append m.jobs [transcriptJob m id account uploader title], nextKey = m.nextKey + 1 }.
 
 # start the oldest queued job when none is processing
 startNext cfg m =
@@ -253,31 +393,44 @@ startNext cfg m =
   | O.Some j -> (setJob j.key (fn x -> { x | state = "processing", detail = "starting", started = Clock.now Unit }) m,
       [Live.Run (fn u -> Pages.Launched j.key (launch cfg j))]).
 
-# `vp ingest` in the background: the shell starts it and returns at once
+# the job's process in the background: the shell starts it and returns at once
 launch cfg j =
-  argv = ["/bin/sh", "-c", "log=$1; shift; exec \"$@\" </dev/null >\"$log\" 2>&1 &", "sh",
-    tmpFile cfg.root j.key "log",
-    cfg.vp, "ingest", "--root={cfg.root}", "--id={j.id}", "--title={j.title}", "--uploader={j.uploader}",
-    "--account={j.account}", "--ffmpeg={cfg.ffmpeg}", "--ffprobe={cfg.ffprobe}", "--limit-s={cfg.ingestLimitS}",
-    "--status={tmpFile cfg.root j.key "status"}", "--base64", "--", tmpFile cfg.root j.key "b64"];
+  status = tmpFile cfg.root j.key "status";
+  command = (if j.kind == "transcribe" then
+      L.concat [[cfg.vp, "transcribe", "--root={cfg.root}", "--whisper={cfg.whisper}", "--model={cfg.whisperModel}",
+        "--ffmpeg={cfg.ffmpeg}", "--limit-s={cfg.ingestLimitS}", "--status={status}", "--force"],
+        (if cfg.vadModel == "" then Nil else ["--vad-model={cfg.vadModel}"]), ["--", j.id]]
+    else
+      [cfg.vp, "ingest", "--root={cfg.root}", "--id={j.id}", "--title={j.title}", "--uploader={j.uploader}",
+       "--account={j.account}", "--description={j.description}", "--tags={S.join " " j.tags}",
+       "--ffmpeg={cfg.ffmpeg}", "--ffprobe={cfg.ffprobe}", "--limit-s={cfg.ingestLimitS}",
+       "--status={status}", "--base64", "--", tmpFile cfg.root j.key "b64"]);
+  argv = L.append ["/bin/sh", "-c", "log=$1; shift; exec \"$@\" </dev/null >\"$log\" 2>&1 &", "sh", tmpFile cfg.root j.key "log"] command;
   case Proc.run argv of
     Err why -> why
-  | Ok r -> if r.status == 0 then "" else "the ingest did not start: {r.err}".
+  | Ok r -> if r.status == 0 then "" else "the job did not start: {r.err}".
 
 launched cfg key why m =
   if why == "" then (m, Nil)
   else finish cfg key "failed" why m.
 
 finish cfg key state detail m =
-  (m2, cmds) = startNext cfg (setJob key (fn x -> { x | state = state, detail = detail }) m);
-  (m2, L.append (cleanUp cfg.root key :: (if state == "done" then [Live.Run (fn u -> Pages.Scanned (Catalogue.read cfg.root))] else Nil)) cmds).
+  job = L.find (fn j -> j.key == key) m.jobs;
+  m1 = setJob key (fn x -> { x | state = state, detail = detail }) m;
+  m2 = (case job of
+      O.Some j -> if state == "done" and j.kind == "ingest" then queueTranscript cfg j.id j.account j.uploader j.title m1 else m1
+    | O.None -> m1);
+  (m3, cmds) = startNext cfg m2;
+  (m3, L.append (cleanUp cfg.root key :: (if state == "done" then [rescan cfg] else Nil)) cmds).
+
+rescan cfg = Live.Run (fn u -> Pages.Scanned (Catalogue.read cfg.root)).
 
 poll cfg m =
   now = Clock.now Unit;
   case L.find (fn j -> j.state == "processing") m.jobs of
     O.None -> (m, Nil)
   | O.Some j ->
-      if now - j.started > cfg.ingestLimitS then finish cfg j.key "failed" "it took longer than {cfg.ingestLimitS} s" m
+      if now - j.started > cfg.ingestLimitS + 60 then finish cfg j.key "failed" "it took longer than {cfg.ingestLimitS} s" m
       else (m, [Live.Run (fn u -> Pages.Polled j.key (case F.readText (tmpFile cfg.root j.key "status") of Ok t -> S.trim t | Err _ -> ""))]).
 
 polled cfg key status m =
@@ -285,6 +438,52 @@ polled cfg key status m =
   else if S.startsWith "failed " status then finish cfg key "failed" (S.dropLeft 7 status) m
   else if S.startsWith "stage " status then (setJob key (fn x -> { x | detail = S.dropLeft 6 status }) m, Nil)
   else (m, Nil).
+
+# ---- editing and retiring --------------------------------------------------------------------
+
+# the video, when this session's account uploaded it
+ownedBy sid id m =
+  v = seenOf sid m;
+  case Catalogue.find id m.videos of
+    O.Some e -> if v.user != "" and e.account == v.user then O.Some e else O.None
+  | O.None -> O.None.
+
+edit sid id m = case ownedBy sid id m of
+    O.None -> (m, Nil)
+  | O.Some e -> (put sid { (seenOf sid m) | editing = id, retiring = "", notice = "" } m,
+      [Live.setClient sid (Pages.editing3 e.title e.description (S.join " " e.tags))]).
+
+saveEdit cfg sid id title0 desc0 m =
+  v = seenOf sid m;
+  title = S.trim title0;
+  case ownedBy sid id m of
+    O.None -> (m, Nil)
+  | O.Some _ ->
+      if title == "" then (put sid { v | notice = "Give the video a title." } m, Nil)
+      else if not (Accounts.validName title) then (put sid { v | notice = "A title cannot hold control characters." } m, Nil)
+      else case Ingest.tagsOf v.fETags of
+        Err why -> (put sid { v | notice = why } m, Nil)
+      | Ok tags -> (put sid { v | notice = "Saving..." } m,
+          [Live.Run (fn u -> Pages.Changed sid id (case Catalogue.describe cfg.root id title (S.trim desc0) tags of Ok _ -> "" | Err why -> why))]).
+
+retire cfg sid id m = case ownedBy sid id m of
+    O.None -> (m, Nil)
+  | O.Some _ -> (put sid { (seenOf sid m) | retiring = id, editing = "" } m, Nil).
+
+confirmRetire cfg sid id m =
+  v = seenOf sid m;
+  case ownedBy sid id m of
+    O.None -> (m, Nil)
+  | O.Some _ -> if v.retiring != id then (m, Nil)
+      else (put sid { v | notice = "Retiring..." } m,
+        [Live.Run (fn u -> Pages.Changed sid "" (case Catalogue.retire cfg.root id of Ok _ -> "" | Err why -> why))]).
+
+# an edit (id) or a retiring ("" id) written, or why not
+changed cfg sid id why m =
+  v = seenOf sid m;
+  if why != "" then (put sid { v | notice = "Not saved: {why}" } m, Nil)
+  else if id == "" then (put sid { v | retiring = "", notice = "" } m, [rescan cfg, Live.Visit sid "/"])
+  else (put sid { v | editing = "", notice = "Saved." } m, [rescan cfg]).
 
 # ---- update -----------------------------------------------------------------------------------
 
@@ -299,24 +498,38 @@ update cfg ev m = case ev of
 
 # a session's message, or (sid 0) the answer of work the driver did
 message cfg sid msg m = case msg of
-    Pages.Arrive url -> (put sid { (seenOf sid m) | page = Pages.pageAt url, counted = False } m, Nil)
-  | Pages.Saw id state -> (heard sid id state m, Nil)
+    Pages.Arrive url -> arrive sid url m
+  | Pages.Saw id state -> heard sid id state m
   | Pages.Mirror c -> mirror cfg sid c m
   | Pages.SignIn user password -> signIn cfg sid user password m
   | Pages.SignOut -> signOut sid m
+  | Pages.Find q -> find sid q m
+  | Pages.Register a b -> (m, [Live.After dueMs (Pages.RegisterDue sid a b)])
   | Pages.Picked file -> picked cfg sid file m
-  | Pages.Upload title -> upload cfg sid title m
+  | Pages.Upload a b -> (m, [Live.After dueMs (Pages.UploadDue sid a b)])
+  | Pages.Jump id ms -> jump sid id ms m
+  | Pages.Edit id -> edit sid id m
+  | Pages.SaveEdit id a b -> (m, [Live.After dueMs (Pages.EditDue sid id a b)])
+  | Pages.CancelEdit -> (put sid { (seenOf sid m) | editing = "", notice = "" } m, Nil)
+  | Pages.Retire id -> retire cfg sid id m
+  | Pages.ConfirmRetire id -> confirmRetire cfg sid id m
+  | Pages.CancelRetire -> (put sid { (seenOf sid m) | retiring = "" } m, Nil)
   | _ -> if sid != 0 then (m, Nil) else driver cfg msg m.
 
 driver cfg msg m = case msg of
-    Pages.Rescan -> (m, [Live.Run (fn u -> Pages.Scanned (Catalogue.read cfg.root))])
-  | Pages.Scanned raw -> ({ m | videos = Catalogue.entries raw }, Nil)
+    Pages.Rescan -> (m, [rescan cfg])
+  | Pages.Scanned raw -> startNext cfg (withVideos raw m)
+  | Pages.RegisterDue s password again -> register cfg s password again m
+  | Pages.UploadDue s title desc -> upload cfg s title desc m
+  | Pages.EditDue s id title desc -> saveEdit cfg s id title desc m
   | Pages.Verified s user name salt token -> verified cfg s user name salt token m
+  | Pages.Registered s user name salt token why -> registered cfg s user name salt token why m
   | Pages.Resumed s token user name -> resumed s token user name m
   | Pages.Stored s key name bytes why -> stored cfg s key name bytes why m
   | Pages.Launched key why -> launched cfg key why m
   | Pages.Poll -> poll cfg m
   | Pages.Polled key status -> polled cfg key status m
+  | Pages.Changed s id why -> changed cfg s id why m
   | Pages.Noted why -> (m, (if why == "" then Nil else [Live.Run (fn u -> _ = Sys.stderr "vp: {why}\n"; Pages.Noted "")]))
   | _ -> (m, Nil).
 
@@ -325,28 +538,42 @@ driver cfg msg m = case msg of
 # this account's jobs as the upload page shows them
 jobsOf account m = L.map (fn j ->
     ahead = L.count (fn o -> o.key < j.key and (o.state == "queued" or o.state == "processing")) m.jobs;
-    (j.title, j.id, j.state, j.detail, ahead))
+    (j.kind, j.title, j.id, j.state, j.detail, ahead))
   (L.filter (fn j -> j.account == account) m.jobs).
+
+# the other videos a watch page lists: the newest, at most 12
+othersOf id m = L.take 8 (Pages.newest (L.filter (fn v -> v.id != id) m.videos)).
 
 project cfg sid m =
   v = seenOf sid m;
-  { page = v.page, videos = m.videos, who = v.name, notice = v.notice,
+  watching = (case v.page of Pages.Watch id -> id | _ -> "");
+  { page = v.page, videos = m.videos, who = v.name, user = v.user, notice = v.notice,
     note = v.note, jobs = (if v.user == "" then Nil else jobsOf v.user m), maxMb = cfg.maxUpload / 1000000,
-    plays = (case v.page of Pages.Watch id -> playsOf id m | _ -> 0) }.
+    plays = m.plays, editing = v.editing, retiring = v.retiring, seek = v.seek,
+    others = (if watching == "" then Nil else othersOf watching m),
+    pendingTranscript = watching != "" and L.any (fn j -> j.kind == "transcribe" and j.id == watching and (j.state == "queued" or j.state == "processing")) m.jobs,
+    found = (case v.page of
+        Pages.Search _ -> L.filterMap (fn f -> case Catalogue.find f.id m.videos of O.Some e -> O.Some (f, e) | O.None -> O.None) (Search.find v.q m.docs)
+      | _ -> Nil),
+    q = v.q, registration = cfg.registration, minPassword = cfg.minPassword }.
 
 titleOf p = case p.page of
     Pages.Index -> "Videos"
   | Pages.Watch id -> (case Catalogue.find id p.videos of O.Some v -> v.title | O.None -> "Not found")
+  | Pages.Search _ -> (if S.trim p.q == "" then "Search" else "{S.trim p.q} - Search")
   | Pages.SignInPage -> "Sign in"
+  | Pages.RegisterPage -> "Sign up"
   | Pages.UploadPage -> "Upload"
   | Pages.Missing _ -> "Not found".
 
 tree engine most p = case p.page of
-    Pages.Index -> Pages.index p.who p.videos
+    Pages.Index -> Pages.index p.who p.videos p.plays
   | Pages.Watch id -> (case Catalogue.find id p.videos of
-        O.Some v -> Pages.watch p.who engine most v p.plays
-      | O.None -> Pages.missing p.who "There is no video called \"{id}\".")
-  | Pages.SignInPage -> Pages.signin p.who p.notice
+        O.Some v -> Pages.watch p.who p.user engine most v (Pages.playsIn p.plays id) (p.editing == id) (p.retiring == id) p.seek p.notice p.others p.plays p.pendingTranscript
+      | O.None -> Pages.missing p.who "There is no video called \"{id}\". It may have been retired.")
+  | Pages.Search _ -> Pages.search p.who p.q p.found p.plays
+  | Pages.SignInPage -> Pages.signin p.who p.notice p.registration
+  | Pages.RegisterPage -> Pages.register p.who p.notice p.registration p.minPassword
   | Pages.UploadPage -> Pages.uploadPage p.who p.maxMb p.note p.jobs
   | Pages.Missing path -> Pages.missing p.who "Nothing is at {path}.".
 
@@ -357,13 +584,26 @@ engineFor most = { Media.engine | machine = Machine.table, abr = Abr.rule most,
 subs m = L.append [Live.Every rescanMs Pages.Rescan, Live.SyncClientState 300 (Pages.Mirror Pages.acct)]
   (if L.any (fn j -> j.state == "processing") m.jobs then [Live.Every 1000 Pages.Poll] else Nil).
 
+# the transcript jobs to queue at start: every video whose pointer has no
+# transcript state, oldest first
+backlog cfg videos m = L.fold (fn acc v -> if v.transcript == "" then queueTranscript cfg v.id v.account v.uploader v.title acc else acc) m
+  (L.reverse (Pages.newest videos)).
+
 # serve the store at ROOT; `ready` is told the port once it listens. Never
 # returns while it serves.
 run : { root : String, host : String, port : Int, quiet : Bool, state : String,
         ffmpeg : String, ffprobe : String, vp : String, maxUpload : Int, ingestLimitS : Int,
-        iterations : Int, lockoutAfter : Int, lockoutS : Int, signinDays : Int, ready : Int -> Unit } -> Unit .
+        iterations : Int, lockoutAfter : Int, lockoutS : Int, signinDays : Int,
+        registration : Bool, signupsPerHour : Int, minPassword : Int, uploadsPerDay : Int,
+        whisper : String, whisperModel : String, vadModel : String, ready : Int -> Unit } -> Unit .
 run s =
-  videos = Catalogue.scan s.root;
+  # thumbnails for the videos ingested before they were made
+  _ = L.each (fn r -> case r of
+      (id, Ok "made") -> _ = Sys.stderr "vp: made a thumbnail for {id}\n"; Unit
+    | (id, Err why) -> _ = Sys.stderr "vp: no thumbnail for {id}: {why}\n"; Unit
+    | _ -> Unit) (Ingest.thumbs s.root s.ffmpeg (L.map (fn r -> case r of (id, _, _, _) -> id) (Catalogue.read s.root)));
+  raw = Catalogue.read s.root;
+  videos = Catalogue.entries raw;
   most = Catalogue.most videos;
   engine = engineFor most;
   cfg = Serve.config s.root s.quiet;
@@ -374,12 +614,13 @@ run s =
     (Err why, _) -> Sys.stderr "vp serve: {P.join s.root "tmp"}: {why}\n"
   | (_, Err why) -> Sys.stderr "vp serve: {why}\n"
   | (_, Ok opened) ->
+      init0 = withVideos raw { videos = Nil, docs = Nil, sessions = Nil, plays = Nil, devices = Accounts.devicesOf opened.lines,
+                   fails = Nil, signups = Nil, reserved = Nil, jobs = Nil, nextKey = Clock.now Unit * 1000, journal = opened.journal };
       _ = Live.serveRouted
         { Live.routedDefaults | address = s.host, port = s.port, store = s.state, title = "Videos", journal = False,
           script = strJoin "" [LJ.src Unit, Media.script engine, B.storage "vp-device" "tok" Pages.tokenHook], body = UI.body, ready = s.ready,
           handlers = [("/o/", objects), ("/v/", objects), ("/health", objects)] }
-        { init = { videos = videos, sessions = Nil, plays = Nil, devices = Accounts.devicesOf opened.lines,
-                   fails = Nil, jobs = Nil, nextKey = Clock.now Unit * 1000, journal = opened.journal },
+        { init = backlog s videos init0,
           update = update s, fields = Nil, codec = codec,
           subs = subs,
           css = (fn p -> ""), cache = Unit, view = (fn sid p cache -> (G.renderStyled (tree engine most p), Unit)),

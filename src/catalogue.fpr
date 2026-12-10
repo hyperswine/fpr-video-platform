@@ -5,14 +5,29 @@
 #
 #   { "format": 1, "id": "sample", "title": "...", "uploader": "...",
 #     "duration_ms": 30000, "state": "ready",
-#     "manifest": HASH, "progressive": HASH, "poster": HASH,
-#     "captions": [{ "object": HASH, "lang": "en", "label": "English" }] }   (captions optional)
+#     "manifest": HASH, "progressive": HASH, "poster": HASH, "thumb": HASH (a
+#     320-pixel poster for the lists; the poster stands in when it is absent),
+#     "captions": [{ "object": HASH, "lang": "en", "label": "English", "source": "machine" }] }
+#
+# and, each optional (older pointers lack them): "account" (the username that
+# uploaded it), "description", "tags" (a list of words), "published"
+# (seconds since 1970), "audio" (false when the source had no sound) and
+# "transcript" ("none" when the engine heard no speech, "failed: WHY" when it
+# could not run). A caption's "source" is "machine" for a transcript the
+# server made and "uploader" otherwise (the default); the uploader's wins.
+#
+# The pointer is the one thing about a video that changes: its uploader can
+# change the title, description and tags (`describe`), the transcript job
+# adds a caption (`withCaption`), and retiring a video moves its pointer to
+# ROOT/retired/ (`retire`): it leaves the catalogue, and its objects stay in
+# the store. Each change writes the pointer beside and renames it into place.
 #
 # Each video also carries the number of renditions its multivariant playlist
 # offers (`rungs`): std/media's engine runs src/abr.fpr's rule, unrolled over
 # the ladder, and `vp serve` builds it for the largest ladder it has.
 
 Store = use "store".
+Vtt = use "vtt".
 F = use "std/file".
 J = use "std/jsondoc".
 P = use "std/path".
@@ -20,9 +35,11 @@ S = use "std/string".
 L = use "std/list".
 O = use "std/option".
 
-Caption = Record { object : String, lang : String, label : String }.
+Caption = Record { object : String, lang : String, label : String, source : String }.
 Entry = Record { id : String, title : String, uploader : String, duration : Int,
-  manifest : String, progressive : String, poster : String, captions : List Caption, rungs : Int }.
+  manifest : String, progressive : String, poster : String, thumb : String, captions : List Caption, rungs : Int,
+  account : String, description : String, tags : List String, published : Int, audio : Bool, transcript : String,
+  cues : List (Int, Int, String) }.
 
 # A video ID: letters, digits, '-' and '_'. It names the pointer's file, so
 # its length is bounded by the file system's name limit (255 bytes, less
@@ -50,9 +67,25 @@ number name doc = case J.get name doc of Ok (J.JNum n) -> n | _ -> 0.
 captionsOf : J.Json -> List Caption .
 captionsOf doc = case J.get "captions" doc of
     Ok (J.JArr items) -> L.filterMap (fn c ->
-        if Store.validHash (field "object" c) then O.Some { object = field "object" c, lang = field "lang" c, label = field "label" c }
+        if Store.validHash (field "object" c) then O.Some { object = field "object" c, lang = field "lang" c, label = field "label" c,
+            source = (if field "source" c == "machine" then "machine" else "uploader") }
         else O.None) items
   | _ -> Nil.
+
+tagsOf : J.Json -> List String .
+tagsOf doc = case J.get "tags" doc of
+    Ok (J.JArr items) -> L.filterMap (fn t -> case t of J.JStr x -> (if x == "" then O.None else O.Some x) | _ -> O.None) items
+  | _ -> Nil.
+
+flag : String -> Bool -> J.Json -> Bool .
+flag name fallback doc = case J.get name doc of Ok (J.JBool b) -> b | _ -> fallback.
+
+# the caption the player shows first and search reads: the uploader's when
+# there is one, else the machine's
+shown : List Caption -> O.Option Caption .
+shown captions = case L.find (fn c -> c.source == "uploader") captions of
+    O.Some c -> O.Some c
+  | O.None -> L.find (fn c -> c.source == "machine") captions.
 
 # how many variant streams a multivariant playlist names (0 when it cannot be read)
 rungsIn : String -> Int .
@@ -65,32 +98,47 @@ rungsOf root h =
 
 # the video with this ID, from its pointer document's text and the number of
 # renditions its manifest names
-entryOf : String -> String -> Int -> Entry .
-entryOf id json rungs = case J.parse json of
-    Err _ -> { id = id, title = id, uploader = "", duration = 0, manifest = "", progressive = "", poster = "", captions = Nil, rungs = rungs }
+# the video with this ID, from its pointer document's text, the number of
+# renditions its manifest names and the text of its shown caption ("" for none)
+entryOf : String -> String -> Int -> String -> Entry .
+entryOf id json rungs vtt = case J.parse json of
+    Err _ -> { id = id, title = id, uploader = "", duration = 0, manifest = "", progressive = "", poster = "", thumb = "", captions = Nil, rungs = rungs,
+        account = "", description = "", tags = Nil, published = 0, audio = True, transcript = "", cues = Nil }
   | Ok doc ->
       title = field "title" doc;
+      duration = number "duration_ms" doc;
       { id = id, title = (if title == "" then id else title), uploader = field "uploader" doc,
-        duration = number "duration_ms" doc, manifest = field "manifest" doc, progressive = field "progressive" doc,
-        poster = field "poster" doc, captions = captionsOf doc, rungs = rungs }.
+        duration = duration, manifest = field "manifest" doc, progressive = field "progressive" doc,
+        poster = field "poster" doc, thumb = (if field "thumb" doc == "" then field "poster" doc else field "thumb" doc),
+        captions = captionsOf doc, rungs = rungs,
+        account = field "account" doc, description = field "description" doc, tags = tagsOf doc,
+        published = number "published" doc, audio = flag "audio" True doc, transcript = field "transcript" doc,
+        cues = (if vtt == "" then Nil else case Vtt.parse vtt of
+            Ok cues -> L.map (fn c -> (c.start, c.end, c.text)) (Vtt.tidy duration cues)
+          | Err _ -> Nil) }.
 
 # what the catalogue is made from, as it is on disk: (ID, the pointer's text,
-# the renditions its manifest names) for every video with a pointer, sorted
-# by ID. (Plain text and numbers, so it can travel in a std/live message.)
-read : String -> List (String, String, Int) .
+# the renditions its manifest names, the shown caption's WebVTT) for every
+# video with a pointer, sorted by ID. (Plain text and numbers, so it can
+# travel in a std/live message.)
+read : String -> List (String, String, Int, String) .
 read root = case F.list (P.join root "videos") of
     Err _ -> Nil
-  | Ok names -> L.sortBy S.compare (fn r -> case r of (id, _, _) -> id) (L.filterMap (fn n -> load root n) names).
+  | Ok names -> L.sortBy S.compare (fn r -> case r of (id, _, _, _) -> id) (L.filterMap (fn n -> load root n) names).
 
-load : String -> String -> O.Option (String, String, Int) .
+load : String -> String -> O.Option (String, String, Int, String) .
 load root name =
   id = if S.endsWith ".json" name then S.left (strlen name - 5) name else "";
   case pointerText root id of
     O.None -> O.None
-  | O.Some json -> O.Some (id, json, (case J.parse json of Ok doc -> rungsOf root (field "manifest" doc) | Err _ -> 0)).
+  | O.Some json -> (case J.parse json of
+      Err _ -> O.Some (id, json, 0, "")
+    | Ok doc -> O.Some (id, json, rungsOf root (field "manifest" doc), (case shown (captionsOf doc) of
+        O.Some c -> (case F.readText (Store.objectPath (Store.Store root) c.object) of Ok t -> t | Err _ -> "")
+      | O.None -> ""))).
 
-entries : List (String, String, Int) -> List Entry .
-entries raw = L.map (fn r -> case r of (id, json, rungs) -> entryOf id json rungs) raw.
+entries : List (String, String, Int, String) -> List Entry .
+entries raw = L.map (fn r -> case r of (id, json, rungs, vtt) -> entryOf id json rungs vtt) raw.
 
 # every video with a pointer, sorted by ID
 scan : String -> List Entry .
@@ -102,3 +150,60 @@ find id videos = L.find (fn v -> v.id == id) videos.
 # the largest ladder in a catalogue (at least 1)
 most : List Entry -> Int .
 most videos = L.fold (fn m v -> if v.rungs > m then v.rungs else m) 1 videos.
+
+# ---- changing a pointer -------------------------------------------------------------
+
+# a document's fields with `name` set to `value` (added at the end when new)
+setField : String -> J.Json -> J.Json -> J.Json .
+setField name value doc = case doc of
+    J.JObj pairs -> if L.any (fn p -> case p of (k, _) -> k == name) pairs
+        then J.JObj (L.map (fn p -> case p of (k, v) -> if k == name then (k, value) else (k, v)) pairs)
+        else J.JObj (L.append pairs [(name, value)])
+  | _ -> doc.
+
+# read a pointer, change it, and write it beside and rename it into place
+change : String -> String -> (J.Json -> Result J.Json String) -> Result Unit String .
+change root id f = case pointerText root id of
+    O.None -> Err "there is no video called {id}"
+  | O.Some json -> (case J.parse json of
+      Err why -> Err "the pointer of {id} is not JSON: {why}"
+    | Ok doc -> (case f doc of
+        Err why -> Err why
+      | Ok doc2 ->
+          path = pointerPath root id;
+          tmp = "{path}.{Sys.timeUs Unit}.part";
+          case F.writeText tmp (strcat (J.pretty doc2) "\n") of
+            Err why -> Err "cannot write {path}: {why}"
+          | Ok _ -> (case F.rename tmp path of Ok _ -> Ok Unit | Err why -> Err "cannot rename {path}: {why}"))).
+
+# the uploader's words about a video
+describe : String -> String -> String -> String -> List String -> Result Unit String .
+describe root id title description tags = change root id (fn doc ->
+  Ok (setField "tags" (J.JArr (L.map (fn t -> J.JStr t) tags))
+       (setField "description" (J.JStr description) (setField "title" (J.JStr title) doc)))).
+
+# a caption added (one from the same source and language replaced), or a
+# transcript's state ("none", "failed: WHY") recorded with no caption
+withCaption : String -> String -> String -> String -> String -> String -> Result Unit String .
+withCaption root id object lang label source = change root id (fn doc ->
+  if object == "" then Ok (setField "transcript" (J.JStr (if source == "" then "none" else source)) doc)
+  else
+    kept = L.filter (fn c -> not (c.source == source and c.lang == lang)) (captionsOf doc);
+    all = L.append kept [{ object = object, lang = lang, label = label, source = source }];
+    Ok (setField "transcript" (J.JStr "done") (setField "captions" (J.JArr (L.map (fn c -> J.JObj [("object", J.JStr c.object),
+      ("lang", J.JStr c.lang), ("label", J.JStr c.label), ("source", J.JStr c.source)]) all)) doc))).
+
+# take a video out of the catalogue: its pointer moves to ROOT/retired/ID.json
+# (an earlier retired one of the same ID is kept as ID.json.N); its objects stay
+retire : String -> String -> Result Unit String .
+retire root id =
+  if not (validId id) then Err "\"{id}\" is not a video ID"
+  else
+    from = pointerPath root id;
+    dir = P.join root "retired";
+    to0 = P.join dir "{id}.json";
+    to = if F.exists to0 then "{to0}.{Sys.timeUs Unit}" else to0;
+    if not (F.exists from) then Err "there is no video called {id}"
+    else case F.create dir of
+      Err why -> Err "cannot create {dir}: {why}"
+    | Ok _ -> (case F.rename from to of Ok _ -> Ok Unit | Err why -> Err "cannot move {from}: {why}").

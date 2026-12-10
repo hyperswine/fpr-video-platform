@@ -1,0 +1,131 @@
+# vtt.fpr -- WebVTT, as much of it as transcripts need (the draft amendment,
+# docs/2026-12-10-CONTENT-SEARCH-AND-SERVER-MEDIA.md, C.1 and E): reading the
+# cues of a file, tidying what a speech engine wrote, and writing it again.
+#
+# A cue is (start ms, end ms, text). A time is mm:ss.ttt or hh:mm:ss.ttt,
+# with exactly the digits WebVTT asks for. Reading is strict about what it keeps
+# and lenient about what it skips: the file must start with "WEBVTT"; a block
+# with a timing line ("00:01.000 --> 00:04.000", hours optional, settings
+# after the end time ignored) is a cue, and every other block (NOTE, STYLE,
+# REGION) is skipped. Cue text keeps its lines, joined by a space; tags such
+# as <i> or <c.yellow> are taken out, and the five entities WebVTT names are
+# read.
+
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+
+Cue = Record { start : Int, end : Int, text : String }.
+
+# "01:02:03.456" or "02:03.456" -> ms; None when it is not a WebVTT time
+timeOf : String -> O.Option Int .
+timeOf t0 =
+  t = S.trim t0;
+  parts = S.split ":" t;
+  secs = (case L.reverse parts of last :: _ -> last | Nil -> "");
+  digits = fn x -> strlen x > 0 and S.allChars (fn c -> c >= 48 and c <= 57) x;
+  case S.split "." secs of
+    [whole, frac] ->
+      if not (digits whole and digits frac and strlen frac == 3 and strlen whole == 2) then O.None
+      else
+        tail = (case parts of
+            [_] -> O.None
+          | [m, _] -> if digits m and strlen m == 2 then O.Some (int m * 60) else O.None
+          | [h, m, _] -> if digits h and strlen h >= 2 and digits m and strlen m == 2 then O.Some (int h * 3600 + int m * 60) else O.None
+          | _ -> O.None);
+        (case tail of
+            O.Some lead -> O.Some ((lead + int whole) * 1000 + int frac)
+          | O.None -> O.None)
+  | _ -> O.None.
+
+int : String -> Int .
+int t = case S.toInt t of Ok n -> n | Err _ -> 0.
+
+# a timing line's start and end
+timing : String -> O.Option (Int, Int) .
+timing line =
+  i = strIndexOf "-->" line;
+  if i < 0 then O.None
+  else
+    rest = S.trim (S.dropLeft (i + 3) line);
+    endText = (case S.split " " rest of x :: _ -> x | Nil -> "");
+    case (timeOf (S.left i line), timeOf endText) of
+      (O.Some a, O.Some b) -> O.Some (a, b)
+    | _ -> O.None.
+
+# text without tags, with WebVTT's entities read
+plain : String -> String .
+plain t =
+  stripped = L.fold (fn acc i -> case acc of (out, inTag) ->
+      c = charAt t i;
+      if c == 60 then (out, True)
+      else if c == 62 and inTag then (out, False)
+      else if inTag then (out, True)
+      else (substr t i 1 :: out, False)) (Nil, False) (L.range 0 (strlen t - 1));
+  joined = (case stripped of (out, _) -> strJoin "" (L.reverse out));
+  L.fold (fn s pair -> case pair of (from, to) -> S.replace from to s) joined
+    [("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "), ("&lrm;", ""), ("&rlm;", ""), ("&amp;", "&")].
+
+# the blocks of a file: runs of lines between blank lines
+blocks : String -> List (List String) .
+blocks body =
+  lines = L.map S.dropCr (S.split "\n" body);
+  final = L.fold (fn acc l -> case acc of (cur, out) ->
+      if S.trim l == "" then (Nil, (if cur == Nil then out else L.reverse cur :: out))
+      else (l :: cur, out)) (Nil, Nil) lines;
+  case final of (cur, out) -> L.reverse (if cur == Nil then out else L.reverse cur :: out).
+
+# the cues of a WebVTT file, in the file's order (Err: it is not WebVTT)
+parse : String -> Result (List Cue) String .
+parse body0 =
+  bom = strJoin "" [chr 239, chr 187, chr 191];
+  body = if S.startsWith bom body0 then S.dropLeft 3 body0 else body0;
+  if not (S.startsWith "WEBVTT" body) then Err "not WebVTT: it does not start with WEBVTT"
+  else Ok (L.filterMap cueOf (L.drop 1 (blocks body))).
+
+cueOf : List String -> O.Option Cue .
+cueOf block =
+  # an optional identifier line, then the timing line
+  (lines, rest) = (case block of
+      a :: more -> if strIndexOf "-->" a >= 0 then (block, more) else (more, L.drop 1 more)
+    | Nil -> (Nil, Nil));
+  case lines of
+    t :: _ -> (case timing t of
+        O.Some (a, b) -> O.Some { start = a, end = b, text = S.trim (S.join " " (L.map (fn l -> S.trim (plain l)) rest)) }
+      | O.None -> O.None)
+  | Nil -> O.None.
+
+# what a speech engine wrote, tidied for showing and searching: cues with no
+# text dropped, a cue that repeats the one before it dropped (Whisper-family
+# models loop over silence and music), times kept inside [0, duration] and in
+# order, and an end never before its start
+tidy : Int -> List Cue -> List Cue .
+tidy duration cues =
+  clamp = fn t -> if t < 0 then 0 else if duration > 0 and t > duration then duration else t;
+  kept = L.fold (fn acc c -> case acc of (out, last, lastEnd) ->
+      text = S.trim c.text;
+      start = (let1 (clamp c.start) lastEnd);
+      end = clamp c.end;
+      if text == "" or text == last then (out, last, lastEnd)
+      else ({ start = start, end = (if end < start then start else end), text = text } :: out, text, start))
+    (Nil, "", 0) cues;
+  case kept of (out, _, _) -> L.reverse out.
+
+let1 : Int -> Int -> Int .
+let1 t floor = if t < floor then floor else t.
+
+# ms as WebVTT writes a time
+timeText : Int -> String .
+timeText ms =
+  h = ms / 3600000;
+  m = (ms / 60000) % 60;
+  s = (ms / 1000) % 60;
+  "{S.padLeft 2 "0" "{h}"}:{S.padLeft 2 "0" "{m}"}:{S.padLeft 2 "0" "{s}"}.{S.padLeft 3 "0" "{ms % 1000}"}".
+
+# the cues as a WebVTT file; text that could end a cue or open a tag is escaped
+render : List Cue -> String .
+render cues = strJoin "" ("WEBVTT\n" :: L.map (fn c ->
+    "\n{timeText c.start} --> {timeText c.end}\n{escape c.text}\n") cues).
+
+escape : String -> String .
+escape t = S.replace "-->" "--&gt;" (S.replace "<" "&lt;" (S.replace "&" "&amp;" t)).

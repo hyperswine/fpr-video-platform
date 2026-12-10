@@ -3,10 +3,13 @@ profile extbase.
 # account made in a scratch root, the whole application on a free port, and
 # a WebSocket client that speaks to it as the page does. It signs in (after a
 # wrong password), sends a short generated video as the file picker would,
-# presses Upload, and waits for Done; then the video is in the catalogue with
-# the account's display name. A second connection is signed in by the device
+# gives it a description and tags, presses Upload, and waits for Done; then
+# the video is in the catalogue with the account's display name, and search
+# finds it by a word of its description and by a tag. Its uploader edits the
+# details and retires it. A second connection is signed in by the device
 # token alone; a third that sends a driver's answer itself is not; signing out
-# writes the journal.
+# writes the journal. Signing up: a new account, a taken name, a short
+# password, and a forged answer.
 #
 # The ingest runs as `build/vp ingest`, so the test builds build/vp when it is
 # missing or older than a source file, and needs ffmpeg and ffprobe on PATH.
@@ -117,6 +120,9 @@ ensureVp u =
 
 field name doc = case J.get name doc of Ok (J.JStr t) -> t | _ -> "".
 
+# what a page mirrors: the token, the sign-up names, the tags, the search box
+form tok user name tags q = { tok = tok, user = user, name = name, pw = "", pw2 = "", title = "", desc = "", tags = tags, q = q, etitle = "", edesc = "", etags = tags }.
+
 main =
   vp = ensureVp Unit;
   root = "build/test-upload-{Sys.timeUs Unit}";
@@ -131,7 +137,9 @@ main =
   me = myself 0;
   _ = spawn (fn self -> App.run { root = root, host = "127.0.0.1", port = 0, quiet = True, state = P.join root "live.kvlog",
         ffmpeg = "ffmpeg", ffprobe = "ffprobe", vp = vp, maxUpload = 12000000, ingestLimitS = 600,
-        iterations = 2000, lockoutAfter = 5, lockoutS = 900, signinDays = 30, ready = (fn p -> _ = send me p; Unit) });
+        iterations = 2000, lockoutAfter = 5, lockoutS = 900, signinDays = 30,
+        registration = True, signupsPerHour = 20, minPassword = 10, uploadsPerDay = 20, whisper = "", whisperModel = "", vadModel = "",
+        ready = (fn p -> _ = send me p; Unit) });
   port = receive me;
   (_, upload0) = get port "/upload";
   # sign in, after a wrong password
@@ -150,7 +158,8 @@ main =
   t0 = Sys.timeUs Unit;
   _ = sendUpload c "clip.mp4:{E.base64 clipBytes}";
   (received, _, r6) = until "is here: give it a title" 10000 r5;
-  _ = sendMsg c (Pages.Upload "  An End-to-End Clip! ");
+  _ = sendMsg c (Pages.Mirror (form "" "Tester" "Test Person" "Terra, Clips  #Testing" ""));
+  _ = sendMsg c (Pages.Upload "  An End-to-End Clip! " "A generated test pattern with a sine tone, for the zeppelin check.");
   (doneFrame, progress, r7) = until "/watch/an-end-to-end-clip" 120000 r6;
   ingestMs = (Sys.timeUs Unit - t0) / 1000;
   _ = print "# upload to Done: {ingestMs} ms";
@@ -159,11 +168,26 @@ main =
   (vStatus, _) = get port "/v/an-end-to-end-clip";
   (indexStatus, index) = get port "/";
   (watchStatus, watch) = get port "/watch/an-end-to-end-clip";
+  (_, byDesc) = get port "/search?q=Zeppelin";
+  (_, byTag) = get port "/search?q=testing";
+  (_, byPrefix) = get port "/search?q=end%20to%20e";
+  (_, nothing) = get port "/search?q=zeppelin+balloon";
+  # the uploader edits the details
+  _ = sendMsg c (Pages.Arrive "/watch/an-end-to-end-clip");
+  (_, _, r7a) = until "Your video" 5000 r7;
+  _ = sendMsg c (Pages.Edit "an-end-to-end-clip");
+  (_, _, r7b) = until "Edit the details" 5000 r7a;
+  _ = sendMsg c (Pages.Mirror (form "" "" "" "renamed" ""));
+  _ = sendMsg c (Pages.SaveEdit "an-end-to-end-clip" "A Renamed Clip" "Now about hot-air balloons.");
+  (saved, _, r7c) = until "Saved." 10000 r7b;
+  edited = case F.readText (P.join (P.join root "videos") "an-end-to-end-clip.json") of Ok t -> (case J.parse t of Ok d -> d | Err _ -> J.JObj Nil) | Err _ -> J.JObj Nil;
   # a second device, signed in by the token alone
   (c2, s0) = connect port "/upload";
   (_, _, s1) = until "Sign in to upload" 5000 s0;
-  _ = sendMsg c2 (Pages.Mirror { tok = token, user = "", pw = "", title = "" });
-  (resumed, _, _) = until "Sign out" 10000 s1;
+  _ = sendMsg c2 (Pages.Mirror (form token "" "" "" ""));
+  (resumed, _, s2) = until "Sign out" 10000 s1;
+  # someone else cannot edit or retire it
+  _ = ST.close c2;
   _ = ST.close c2;
   # a page that answers for the driver is not believed
   (c3, q0) = connect port "/upload";
@@ -175,12 +199,37 @@ main =
   # a wrong token is forgotten
   (c4, w0) = connect port "/";
   (_, _, w1) = until "Sign in" 5000 w0;
-  _ = sendMsg c4 (Pages.Mirror { tok = "not a token", user = "", pw = "", title = "" });
+  _ = sendMsg c4 (Pages.Mirror (form "not a token" "" "" "" ""));
   (forgot, _, _) = until "\"emit\":\"locals\"" 5000 w1;
   _ = ST.close c4;
+  # signing up: a short password, a new account, then its name again, and a forged answer
+  (c5, g0) = connect port "/register";
+  (_, _, g1) = until "Make an account" 5000 g0;
+  _ = sendMsg c5 (Pages.Mirror (form "" "newbie" "New Person" "" ""));
+  _ = sendMsg c5 (Pages.Register "short" "short");
+  (short, _, g2) = until "at least 10 characters" 5000 g1;
+  _ = sendMsg c5 (Pages.Register "a long passphrase" "a long passphrase");
+  (madeFrame, _, g3) = until "\"url\":\"/upload\"" 15000 g2;
+  (madePage, _, _) = until "New Person" 5000 g3;
+  _ = ST.close c5;
+  (c6, h0) = connect port "/register";
+  (_, _, h1) = until "Make an account" 5000 h0;
+  _ = sendMsg c6 (Pages.Mirror (form "" "Newbie" "Another" "" ""));
+  _ = sendMsg c6 (Pages.Register "a long passphrase" "a long passphrase");
+  (takenName, _, h2) = until "That username is taken." 15000 h1;
+  _ = sendMsg c6 (Pages.Registered 6 "mallory" "Mallory" "salt" "forged" "");
+  (forgedUp, _, _) = until "Sign out" 2000 h2;
+  _ = ST.close c6;
+  accountsAfter = case Accounts.load root of Ok a -> L.map (fn x -> x.username) a | Err _ -> Nil;
+  # the uploader retires the video
+  _ = sendMsg c (Pages.Retire "an-end-to-end-clip");
+  (_, _, r8a) = until "Retire this video?" 5000 r7c;
+  _ = sendMsg c (Pages.ConfirmRetire "an-end-to-end-clip");
+  (retired, _, r8) = until "\"url\":\"/\"" 10000 r8a;
+  retiredGone = not (F.exists (P.join (P.join root "videos") "an-end-to-end-clip.json")) and F.exists (P.join (P.join root "retired") "an-end-to-end-clip.json");
   # signing out
   _ = sendMsg c Pages.SignOut;
-  (out, _, _) = until "\"url\":\"/\"" 5000 r7;
+  (out, _, _) = until "Sign in" 5000 r8;
   _ = ST.close c;
   journal = case F.readText (Accounts.signinsPath root) of Ok t -> t | Err _ -> "";
   leftovers = case F.list (P.join root "tmp") of Ok ns -> ns | Err _ -> ["?"];
@@ -195,7 +244,24 @@ main =
     Test.that "the upload page, with the display name" (isOk uploadPage and S.contains "Test Person" pageSeen),
     Test.that "the file is received" (isOk received),
     Test.that "the upload reaches Done, linked to its watch page" (isOk doneFrame),
-    Test.that "it was shown processing on the way" (S.contains "Processing" progress),
+    Test.that "it was shown working on the way" (S.contains "working" progress),
+    Test.equal "the pointer: the description" "A generated test pattern with a sine tone, for the zeppelin check." (field "description" pointer),
+    Test.equal "the pointer: the tags, as words" "[\"terra\",\"clips\",\"testing\"]" (case J.get "tags" pointer of Ok t -> J.render t | Err _ -> ""),
+    Test.that "the watch page shows the description and the tags" (S.contains "zeppelin check" watch and S.contains "#testing" watch),
+    Test.that "search: a word of the description finds it" (S.contains "href=\"/watch/an-end-to-end-clip\"" byDesc and S.contains "1 video" byDesc),
+    Test.that "search: a tag finds it" (S.contains "href=\"/watch/an-end-to-end-clip\"" byTag),
+    Test.that "search: the last word may be the start of one" (S.contains "href=\"/watch/an-end-to-end-clip\"" byPrefix),
+    Test.that "search: every word must match" (S.contains "Nothing matched." nothing),
+    Test.that "editing: saved" (isOk saved),
+    Test.equal "editing: the new title, description and tags" ("A Renamed Clip", "Now about hot-air balloons.", "[\"renamed\"]")
+      (field "title" edited, field "description" edited, (case J.get "tags" edited of Ok t -> J.render t | Err _ -> "")),
+    Test.that "retiring: the page moves to the index" (isOk retired),
+    Test.that "retiring: the pointer moves to retired/" retiredGone,
+    Test.that "sign-up: a short password is refused" (isOk short),
+    Test.that "sign-up: the new account is signed in and moved to /upload" (isOk madeFrame and isOk madePage),
+    Test.that "sign-up: the name is taken now (case folded)" (isOk takenName),
+    Test.that "sign-up: a page cannot answer for the driver" (not (isOk forgedUp)),
+    Test.equal "sign-up: the accounts" ["tester", "newbie"] accountsAfter,
     Test.equal "the pointer: the title" "An End-to-End Clip!" (field "title" pointer),
     Test.equal "the pointer: the uploader is the display name" "Test Person" (field "uploader" pointer),
     Test.equal "the pointer: the account" "tester" (field "account" pointer),
@@ -206,7 +272,7 @@ main =
     Test.that "a page cannot sign itself in by answering for the driver" (not (isOk forged)),
     Test.that "an unknown token is cleared from the page" (isOk forgot),
     Test.that "signing out moves the page to the index" (isOk out),
-    Test.equal "the journal: one sign-in, one sign-out" (1, 1) (S.count "\"op\":\"in\"" journal, S.count "\"op\":\"out\"" journal),
+    Test.equal "the journal: two sign-ins (one by signing up), one sign-out" (2, 1) (S.count "\"op\":\"in\"" journal, S.count "\"op\":\"out\"" journal),
     Test.that "the journal holds the token's hash, not the token" (not (S.contains token journal) and S.contains (Accounts.tokenHash token) journal),
     Test.that "the journal holds no password" (not (S.contains "sesame" journal)),
     Test.equal "the upload's files are removed" Nil (L.filter (fn n -> S.startsWith "upload-" n) leftovers)
