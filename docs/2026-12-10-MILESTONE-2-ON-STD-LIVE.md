@@ -83,10 +83,8 @@ because std/http's request has no HTTP version and checks no Host.
 | browser check, `tests/browser/playback.cjs` | 261 | 282 |
 
 A `grep` of the tree finds no `.js`, `.css` or `.html` file, and `src/` has
-no HTML, CSS or JavaScript string and no std/javascript value, with one
-exception: `src/pages.fpr`'s `download` names an `a` element and its `href`
-through std/ui's escape hatch (`UI.element`), because std/ui's only link is
-to a page of the application (below, "std gaps").
+no HTML, CSS or JavaScript string and no std/javascript value. The MP4 link is
+`UI.linkOut`, which std/ui gained for this (below, "std gaps").
 
 ## Checks
 
@@ -141,10 +139,9 @@ shared with other sessions' compiles throughout.
 
 ## std gaps and friction
 
-- **std/ui has no link to an address that is not a page.** `UI.link` is
-  `View.nav`; std/livejs moves the session to the address instead of
-  loading it, so a link to an object would be routed as a page. The MP4 link
-  uses std/ui's element escape hatch.
+- **std/ui had no link to an address that is not a page.** `UI.link` is
+  `View.nav`, which std/livejs routes as a page. Fixed in std: `UI.linkOut`
+  (fprisc ef8c6afa, in 0.20.0); the MP4 link uses it.
 - **clientcalc has no fold, count or let.** Unrolling over the ladder fixes
   a bound when the server starts, and the estimate's subexpression is
   repeated wherever it is used (in `covers` and in `fits` for each rung).

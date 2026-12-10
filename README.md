@@ -245,11 +245,8 @@ connection, and a hand-written JavaScript twin of the ABR because nothing
 carried an FP-RISC function to the page. std/live's route handlers and
 std/media (fprisc 0.20.0) removed both. What is left, and what the port hit:
 
-- **std/ui has no link to an address that is not a page.** `UI.link` is
-  std/view's `nav`, which std/live turns into a move between pages; a link to
-  an object (the MP4) would be routed as a page. `src/pages.fpr`'s `download`
-  uses std/ui's element escape hatch (`UI.element "a"` with an `href`), the
-  only place the application names an HTML tag.
+- **A link the browser follows itself** (the MP4) needed `UI.linkOut`, added
+  to std/ui for 0.20.0: `UI.link` is std/view's `nav`, a move between pages.
 - **clientcalc has no fold and no let.** The ABR is unrolled over the last
   five samples and over the ladder, so the page's expression has a bound
   fixed when `vp serve` starts (the largest ladder it finds), and the

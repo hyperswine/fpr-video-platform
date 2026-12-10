@@ -53,10 +53,7 @@ clock ms = Media.timeText Media.clock ms.
 plays : Int -> String .
 plays n = if n == 1 then "1 play" else "{n} plays".
 
-# an ordinary link, for an object: std/ui's links are to the application's
-# own pages (View.nav), which an object is not
-download : String -> String -> G.Node .
-download url label = UI.element "a" [G.Att "href" url] [G.Txt label].
+
 
 frame : List G.Node -> G.Node .
 frame kids = UI.page UI.day { UI.stack | gap = 4, pad = 4, fill = UI.Broad } kids.
@@ -87,7 +84,7 @@ watch engine most entry count = frame [
         UI.space Unit,
         Media.renditionLabel { UI.txt | tone = UI.Muted, tabular = True } @Client.player],
       UI.hstack { UI.stack | gap = 3 } [
-        download (object entry.progressive) "MP4",
+        UI.linkOut UI.txt (object entry.progressive) "MP4",
         UI.link { UI.txt | tone = UI.Accent } "/" "All videos"]])].
 
 # the screen, or why this video cannot play here
