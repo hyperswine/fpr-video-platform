@@ -1,0 +1,64 @@
+# tests/lib/abr-native.fpr -- the ABR rules of design section 7.2 as a plain
+# function: the oracle src/abr.fpr's clientcalc expression is checked against
+# (tests/abr.fpr). This was src/abr.fpr until the rules moved into the page
+# (milestone 2 on std/live); it is kept unchanged so the comparison means
+# something.
+#
+#   AbrNative.choose { bufferMs = 12000, samples = [3000000, 3200000], viewportH = 720,
+#                      current = 0, saveData = False } ladder
+#
+# `ladder` is the renditions as (height, bandwidth in bit/s), lowest first;
+# `samples` are the throughputs of the last segments in bit/s, newest last;
+# the answer is an index into the ladder.
+
+L = use "std/list".
+O = use "std/option".
+
+# 1e12 / sample, floored: the harmonic mean in integers
+scale = 1000000000000.
+
+# the estimate of the next segment's throughput, in bit/s (0 with no samples)
+estimate : List Int -> Int .
+estimate samples =
+  recent = L.drop (L.length samples - 5) samples;
+  n = L.length recent;
+  inverse = L.sum (L.map (fn s -> scale / (if s < 1 then 1 else s)) recent);
+  if n == 0 then 0
+  else if inverse == 0 then 0 - 1    # every sample faster than 1 Tbit/s: unbounded
+  else (8 * n * scale) / (10 * inverse).
+
+bandwidthAt : Int -> List (Int, Int) -> Int .
+bandwidthAt i ladder = case L.get i ladder of O.Some (_, bw) -> bw | O.None -> 0.
+
+# the highest index the viewport needs: the smallest rendition at least as
+# tall as it, or the tallest; a viewport of no height needs the lowest
+viewportCap : Int -> List (Int, Int) -> Int .
+viewportCap viewportH ladder =
+  top = L.length ladder - 1;
+  if viewportH <= 0 then 0
+  else case L.find (fn ih -> case ih of (_, (h, _)) -> h >= viewportH) (L.indexed ladder) of
+    O.Some (i, _) -> i
+  | O.None -> top.
+
+cap : Int -> Bool -> List (Int, Int) -> Int .
+cap viewportH saveData ladder =
+  v = viewportCap viewportH ladder;
+  if saveData and v > 1 then 1 else v.
+
+# the highest index whose bandwidth the estimate covers (0 when none does)
+fits : Int -> List (Int, Int) -> Int .
+fits est ladder = L.fold (fn best ib -> case ib of (i, (_, bw)) ->
+  if est < 0 or bw <= est then i else best) 0 (L.indexed ladder).
+
+choose : { bufferMs : Int, samples : List Int, viewportH : Int, current : Int, saveData : Bool } -> List (Int, Int) -> Int .
+choose s ladder =
+  limit = cap s.viewportH s.saveData ladder;
+  current = if s.current < 0 then 0 else s.current;
+  est = estimate s.samples;
+  covers = fn bw -> est < 0 or est >= bw;
+  if ladder == Nil then 0
+  else if current > limit then limit
+  else if s.bufferMs > 10000 and current + 1 <= limit and s.samples != Nil and covers (bandwidthAt (current + 1) ladder) then current + 1
+  else if s.samples != Nil and current > 0 and (s.bufferMs < 5000 or not (covers (bandwidthAt current ladder)))
+    then (if fits est ladder < current - 1 then fits est ladder else current - 1)
+  else current.

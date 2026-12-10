@@ -1,0 +1,72 @@
+# tests/lib/abr-cases.fpr -- inputs for the ABR comparison (tests/abr.fpr):
+# the boundaries the rules turn on, then cases drawn from a fixed linear
+# congruential sequence, so every run checks the same ones. This was
+# tools/abr-vectors.fpr, which wrote them as JSON for the browser check when
+# web/player.js had a twin of the rules; the page now runs src/abr.fpr's
+# expression itself, so the comparison is native.
+#
+# A case is (bufferMs, samples, viewportH, current, saveData, ladder), the
+# ladder as (height, bit/s), lowest first.
+L = use "std/list".
+O = use "std/option".
+
+ladders = [
+  Nil,
+  [(360, 600000)],
+  [(360, 600000), (720, 2500000), (1080, 5000000)],
+  [(240, 300000), (360, 700000), (480, 1200000), (720, 2800000), (1080, 6000000), (2160, 16000000)]].
+
+# the most rungs any case's ladder has
+most : Int .
+most = L.fold (fn m l -> if L.length l > m then L.length l else m) 0 ladders.
+
+heights = [0, 1, 240, 359, 360, 361, 540, 720, 1080, 1440, 2160].
+
+lcg : Int -> Int .
+lcg s = (s * 1103515245 + 12345) % 2147483648.
+
+pick : Int -> List a -> a -> a .
+pick r xs fallback = O.withDefault fallback (L.get (r % atLeast1 (L.length xs)) xs).
+
+atLeast1 : Int -> Int .
+atLeast1 n = if n < 1 then 1 else n.
+
+# a throughput sample: mostly ordinary rates, sometimes tiny, zero or huge
+sample : Int -> Int .
+sample r =
+  kind = r % 20;
+  if kind == 0 then 0
+  else if kind == 1 then r % 100
+  else if kind == 2 then 1000000000 + r % 1000000000
+  else r % 20000001.
+
+# (bufferMs, samples, viewportH, current, saveData, which ladder)
+boundaries = [
+  (10000, [5000000], 720, 0, False, 2), (10001, [5000000], 720, 0, False, 2),
+  (5000, [5000000], 1080, 2, False, 2), (4999, [5000000], 1080, 2, False, 2),
+  (12000, [3125000], 1080, 0, False, 2), (12000, [3124999], 1080, 0, False, 2),
+  (7000, [3125000], 1080, 1, False, 2), (7000, [3124999], 1080, 1, False, 2),
+  (20000, Nil, 1080, 1, False, 2), (20000, [90000000], 1080, 1, True, 2),
+  (20000, [90000000], 1080, 0, True, 2), (20000, [90000000], 1080, 9, False, 2),
+  (20000, [90000000], 0, 2, False, 2), (0, Nil, 0, 0, False, 0), (12000, [0], 720, 0, False, 2),
+  (12000, [1, 1, 1, 1, 1, 9000000], 1080, 0, False, 3),
+  (12000, [2000000000000, 3000000000000], 2160, 0, False, 3), (4000, [2000000000000], 2160, 5, False, 3)].
+
+fixed = L.map (fn b -> case b of (bufferMs, samples, viewportH, current, saveData, li) ->
+  (bufferMs, samples, viewportH, current, saveData, pick li ladders Nil)) boundaries.
+
+# one drawn case and the sequence after it
+drawn s0 =
+  s1 = lcg s0; s2 = lcg s1; s3 = lcg s2; s4 = lcg s3; s5 = lcg s4; s6 = lcg s5;
+  n = s3 % 8;
+  (samples, s7) = Sys.loop (Nil, s6, 0) (fn st -> case st of (acc, s, i) ->
+      if i >= n then (False, (acc, s, i)) else (True, (L.append acc [sample (s / 7)], lcg s, i + 1)))
+    |> (fn st -> case st of (acc, s, _) -> (acc, s));
+  ((s1 % 40001, samples, pick (s2 / 3) heights 0, s4 % 7 - 1, s5 % 4 == 0, pick (s0 / 5) ladders Nil), s7).
+
+# the boundaries, then `count` drawn cases
+cases count =
+  (drawnCases, _) = Sys.loop (Nil, 20261210, 0) (fn st -> case st of (acc, s, i) ->
+      if i >= count then (False, (acc, s, i)) else case drawn s of (c, next) -> (True, (c :: acc, next, i + 1)))
+    |> (fn st -> case st of (acc, s, _) -> (acc, s));
+  L.append fixed (L.reverse drawnCases).
