@@ -1,10 +1,13 @@
 # tools/check-browser.sol -- playback in a real browser, against the design's
-# timing contract (section 7.3). It builds build/vp, serves the store on a
-# free port, runs tests/browser/playback.cjs against it and stops the server.
+# timing contract (section 7.3), then accounts and uploads. It builds
+# build/vp, serves the store on a free port, runs tests/browser/playback.cjs
+# against it and stops the server; then it makes a scratch root with one
+# account (`vp user add`) and a 4 s clip (ffmpeg's testsrc), serves that with
+# a 1 MB upload cap and a brake of 3, and runs tests/browser/upload.cjs.
 #
 #   fpr sol tools/check-browser.sol [--root=data] [--video=sample] [--runs=3]
 #
-# Needs the video ingested first (fpr sol tools/ingest.sol), Node with
+# Needs ffmpeg and ffprobe on PATH for the upload check, the video ingested first (fpr sol tools/ingest.sol), Node with
 # Playwright on NODE_PATH, and a Chromium that plays H.264 and AAC:
 # Playwright's own, or the one CHROME_BIN names. Builds with $FPR (default:
 # fpr; FPR_HOME as the environment has it). The exit status is the check's: 0 when every budget it checks is met.
@@ -55,6 +58,30 @@ browse base video runs = Proc.inheritNow (ProcessSpec
   ["node", "tests/browser/playback.cjs", base, "build/browser-check.json"]
   "" [("VIDEO", video), ("RUNS", runs)] "" 0).
 
+# the upload check's account
+checkUser = "checker".
+checkPassword = "a password for the browser check".
+checkName = "Check Person".
+
+uploadCheck : String -> String -> Result Int String .
+uploadCheck base clip = Proc.inheritNow (ProcessSpec
+  ["node", "tests/browser/upload.cjs", base, "build/upload-check.json"]
+  "" [("VP_USER", checkUser), ("VP_PASSWORD", checkPassword), ("VP_VIDEO_FILE", clip), ("VP_NAME", checkName),
+      ("VP_MAX_MB", "1"), ("VP_LOCKOUT", "3")] "" 0).
+
+# start `vp serve` with these arguments, run `check` against it, stop it
+served : List String -> (String -> Result Int String) -> Result Int String .
+served serveArgs check =
+  server = unwrap (Child.open (L.append ["build/vp", "serve"] serveArgs));
+  (said, server2) = Child.expect "/\n" 10000 server;
+  outcome = (case said of
+      Err why -> Err "the origin did not start: {why}"
+    | Ok bytes -> (case baseIn (Utf8.decodeReplace bytes) of
+          "" -> Err "the origin said something else: {Utf8.decodeReplace bytes}"
+        | base -> (_ = print "origin at {base}"; check base)));
+  _ = Child.kill server2;
+  outcome.
+
 argv =
   >! args Unit.
 
@@ -70,15 +97,18 @@ argv =
    _ = print "building build/vp with {fpr}";
    _ = capture ["mkdir", "-p", "build"];  # fpr build does not make the output's directory
    _ = capture [fpr, "build", "src/main.fpr", "-o", "build/vp"];
-   server = unwrap (Child.open ["build/vp", "serve", "--root={root}", "--port=0", "--quiet"]);
-   (said, server2) = Child.expect "/\n" 10000 server;
-   outcome = (case said of
-       Err why -> Err "the origin did not start: {why}"
-     | Ok bytes -> (case baseIn (Utf8.decodeReplace bytes) of
-           "" -> Err "the origin said something else: {Utf8.decodeReplace bytes}"
-         | base -> (_ = print "origin at {base}"; browse base video runs)));
-   _ = Child.kill server2;
-   (case outcome of
-       Ok 0 -> print "browser check passed; results in build/browser-check.json"
-     | Ok status -> (_ = print "browser check failed (exit {status}); results in build/browser-check.json"; Script.exit 1)
-     | Err why -> error "check-browser: {why}").
+   playback = served ["--root={root}", "--port=0", "--quiet"] (fn base -> browse base video runs);
+   scratch = "build/browser-upload";
+   _ = capture ["rm", "-rf", scratch];
+   _ = capture ["mkdir", "-p", scratch];
+   _ = (case unwrap (Proc.runNow (ProcessSpec ["build/vp", "user", "add", "--root={scratch}", "--iterations=20000", "--name={checkName}", checkUser] "" [] "{checkPassword}\n" 0)) of
+       ProcessResult status _ err -> if status == 0 then Unit else error "check-browser: vp user add: {err}");
+   clip = "{scratch}/clip.mp4";
+   _ = capture ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:duration=4",
+     "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", clip];
+   uploads = served ["--root={scratch}", "--port=0", "--quiet", "--max-upload-mb=1", "--lockout-after=3"] (fn base -> uploadCheck base clip);
+   (case (playback, uploads) of
+       (Ok 0, Ok 0) -> print "browser check passed; results in build/browser-check.json and build/upload-check.json"
+     | (Err why, _) -> error "check-browser: {why}"
+     | (_, Err why) -> error "check-browser: {why}"
+     | (a, b) -> (_ = print "browser check failed (playback {a}, uploads {b}); results in build/browser-check.json and build/upload-check.json"; Script.exit 1)).

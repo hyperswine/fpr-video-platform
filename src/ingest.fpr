@@ -1,0 +1,403 @@
+# ingest.fpr -- turn one uploaded video file into a published video: what
+# tools/ingest.sol does for the generated sample, done by `vp` itself so the
+# server needs no FP-RISC toolchain (only ffmpeg and ffprobe).
+#
+#   vp ingest --root=R --id=ID --title=T [--uploader=NAME] [--account=USER]
+#             [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--status=FILE] [--base64] FILE
+#
+# Steps (each written to the status file, when one is named, as one line:
+# "stage TEXT", then "done ID" or "failed REASON"):
+#
+#   1. with --base64, FILE holds the video as base64 (what the upload page
+#      receives); it is decoded in pieces into the work directory;
+#   2. ffprobe must find a video stream (not a still image or a cover picture)
+#      and a duration; its size, frame rate and whether it has sound are read;
+#   3. one ffmpeg run makes the H.264 renditions, CMAF fMP4 in 4 s segments
+#      with keyframes forced at the same instants, as HLS (design section
+#      4.1's ladder, never above the source's own height: 360p, 720p, 1080p,
+#      and the source's height when it lies between), and the faststart MP4
+#      (the largest rendition no taller than 720p, with the sound);
+#   4. the sound as AAC-LC (silence when the file has none, so every video
+#      has the same shape), and a JPEG poster from 1 s in;
+#   5. every file into the store (store.fpr), the playlists rewritten to name
+#      objects by hash, the multivariant playlist, and the pointer
+#      ROOT/videos/ID.json, written beside and renamed into place. An ID that
+#      already has a pointer is refused.
+#
+# The renditions use x264's constant quality (CRF 21) under a VBV cap at the
+# rung's bit rate, so a screen recording that compresses well is not padded
+# out to the cap; the playlists' BANDWIDTH is measured from the segments.
+
+Store = use "store".
+Mp4 = use "mp4".
+Catalogue = use "catalogue".
+F = use "std/file".
+ST = use "std/stream".
+E = use "std/encoding".
+J = use "std/jsondoc".
+P = use "std/path".
+Proc = use "std/proc".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+R = use "std/result".
+
+Job = Record { root : String, id : String, title : String, uploader : String, account : String,
+  ffmpeg : String, ffprobe : String, source : String, base64 : Bool, status : String, keepWork : Bool, limitMs : Int }.
+
+# what ffprobe says about the source
+Source = Record { width : Int, height : Int, durationMs : Int, fps1000 : Int, audio : Bool }.
+
+# a rendition: its name, height and bit rate cap in kbit/s
+Rung = Record { name : String, height : Int, kbps : Int }.
+
+next : Result a String -> (a -> Result b String) -> Result b String .
+next r f = case r of Ok v -> f v | Err why -> Err why.
+
+# ---- status ------------------------------------------------------------------------
+
+# one line, written beside and renamed over, so a reader never sees half of it
+say : String -> String -> Unit .
+say statusPath line =
+  if statusPath == "" then Unit
+  else
+    tmp = "{statusPath}.part";
+    _ = F.writeText tmp "{line}\n";
+    _ = F.rename tmp statusPath;
+    Unit.
+
+stage : Job -> String -> Result Unit String .
+stage job text = _ = say job.status "stage {text}"; Ok Unit.
+
+# ---- processes ---------------------------------------------------------------------
+
+# the first lines of a program's complaint
+gist : String -> String .
+gist err = S.join " / " (L.take 3 (L.filter (fn l -> l != "") (L.map S.trim (S.split "\n" err)))).
+
+runTool : Int -> List String -> Result String String .
+runTool limitMs argv = case Proc.spawn { argv = argv, dir = "", input = "", env = Nil, limitMs = limitMs } of
+    Err why -> Err "{(case argv of a :: _ -> a | Nil -> "?")}: {why}"
+  | Ok r -> if r.status == 0 then Ok r.out else Err "{(case argv of a :: _ -> P.fileName a | Nil -> "?")} exited {r.status}: {gist r.err}".
+
+ffmpeg : Job -> List String -> Result String String .
+ffmpeg job rest = runTool job.limitMs (L.append [job.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"] rest).
+
+# ---- base64 -------------------------------------------------------------------------
+
+# decode a base64 file into `out`, a piece at a time (3 MiB of text a piece)
+decodeFile : String -> String -> Result Unit String .
+decodeFile from out = case F.readText from of
+    Err why -> Err "cannot read the upload: {why}"
+  | Ok text0 ->
+      text = S.trim text0;
+      piece = 3145728;
+      n = strlen text;
+      if band n 3 != 0 then Err "the upload is not base64: its length is not a multiple of four"
+      else case F.open out "w" of
+        Err why -> Err "cannot write {out}: {why}"
+      | Ok st ->
+          r = Sys.loop (0, Ok Unit) (fn acc -> case acc of
+              (at, Err why) -> (False, acc)
+            | (at, Ok _) ->
+                if at >= n then (False, acc)
+                else
+                  len = if n - at < piece then n - at else piece;
+                  (case E.fromBase64 (substr text at len) of
+                      Err why -> (False, (at, Err "the upload is not base64: {why}"))
+                    | Ok bytes -> (case ST.write bytes st of
+                        Err why -> (False, (at, Err "cannot write {out}: {why}"))
+                      | Ok _ -> (True, (at + len, Ok Unit)))));
+          _ = ST.close st;
+          case r of (_, res) -> res.
+
+# ---- probing ---------------------------------------------------------------------------
+
+text : String -> J.Json -> String .
+text name doc = case J.get name doc of Ok (J.JStr t) -> t | Ok (J.JReal t) -> t | Ok (J.JNum n) -> "{n}" | _ -> "".
+
+number : String -> J.Json -> Int .
+number name doc = case J.get name doc of Ok (J.JNum n) -> n | _ -> 0.
+
+# "47.083333" -> 47083 (ms), in integers from the decimal text
+millis : String -> Int .
+millis t = case S.split "." (S.trim t) of
+    [whole, frac] -> whole' whole * 1000 + whole' (S.left 3 (strcat frac "000"))
+  | [whole] -> whole' whole * 1000
+  | _ -> 0.
+
+whole' : String -> Int .
+whole' t = case S.toInt t of Ok n -> n | Err _ -> 0.
+
+# "30000/1001" -> 29970 (frames per 1000 s)
+rate : String -> Int .
+rate t = case S.split "/" t of
+    [a, b] -> if whole' b > 0 then whole' a * 1000 / whole' b else 0
+  | _ -> 0.
+
+attached : J.Json -> Bool .
+attached stream = case J.path ["disposition", "attached_pic"] stream of Ok (J.JNum n) -> n != 0 | _ -> False.
+
+# what ffprobe's JSON says, or why it is not a video this can publish
+sourceOf : String -> Result Source String .
+sourceOf json = case J.parse json of
+    Err why -> Err "ffprobe's answer is not JSON: {why}"
+  | Ok doc ->
+      streams = (case J.get "streams" doc of Ok (J.JArr xs) -> xs | _ -> Nil);
+      format = (case J.get "format" doc of Ok f -> f | Err _ -> J.JObj Nil);
+      videos = L.filter (fn s -> text "codec_type" s == "video" and not (attached s)) streams;
+      formatName = text "format_name" format;
+      duration = millis (text "duration" format);
+      case videos of
+        Nil -> Err "not a video: ffprobe found no video stream in it"
+      | v :: _ ->
+          if S.contains "image2" formatName or S.endsWith "_pipe" formatName then Err "not a video: it is a still image ({formatName})"
+          else if duration < 100 then Err "not a video: it has no duration (a still image?)"
+          else if number "width" v < 2 or number "height" v < 2 then Err "not a video: its picture has no size"
+          else
+            fps = rate (text "avg_frame_rate" v);
+            Ok { width = number "width" v, height = number "height" v, durationMs = duration,
+                 fps1000 = (if fps > 0 then fps else rate (text "r_frame_rate" v)),
+                 audio = L.any (fn s -> text "codec_type" s == "audio") streams }.
+
+probe : Job -> String -> Result Source String .
+probe job path = case runTool job.limitMs [job.ffprobe, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path] of
+    Err why -> Err "not a video file ffprobe can read ({S.replace (strcat path ": ") "" why})"
+  | Ok out -> sourceOf out.
+
+# ---- the ladder ---------------------------------------------------------------------------
+
+# design section 4.1: (height, kbit/s)
+ladder = [(360, 600), (720, 2500), (1080, 5000)].
+
+even : Int -> Int .
+even n = n - band n 1.
+
+# the renditions for a source `height` pixels tall: every rung of the ladder
+# below it, and the source's own height (even, at most 1080) with a cap
+# scaled by area from the rung above it
+rungsFor : Int -> List Rung .
+rungsFor height =
+  top = even (if height > 1080 then 1080 else height);
+  below = L.filter (fn r -> case r of (h, _) -> h < top) ladder;
+  above = case L.find (fn r -> case r of (h, _) -> h >= top) ladder of O.Some r -> r | O.None -> (1080, 5000);
+  own = case above of (h, k) -> if h == top then k else (let0 (k * top * top / (h * h)));
+  L.map (fn r -> case r of (h, k) -> { name = "r{h}", height = h, kbps = k })
+    (L.append below [(top, own)]).
+
+let0 : Int -> Int .
+let0 k = if k < 100 then 100 else k.
+
+# the progressive MP4's rendition: the tallest no taller than 720
+progressiveOf : List Rung -> Rung .
+progressiveOf rungs =
+  fits = L.filter (fn r -> r.height <= 720) rungs;
+  case L.reverse fits of r :: _ -> r | Nil -> (case rungs of r :: _ -> r | Nil -> { name = "r360", height = 360, kbps = 600 }).
+
+# ---- encoding -------------------------------------------------------------------------------
+
+h264 : Source -> Rung -> List String .
+h264 src r =
+  gop = if src.fps1000 > 0 then src.fps1000 * 8 / 1000 + 1 else 250;
+  ["-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-pix_fmt", "yuv420p",
+   "-crf", "21", "-maxrate", "{r.kbps}k", "-bufsize", "{r.kbps * 2}k",
+   "-g", "{gop}", "-sc_threshold", "0", "-force_key_frames", "expr:gte(t,n_forced*4)"].
+
+aacArgs = ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000"].
+
+hls : String -> List String .
+hls dir = ["-f", "hls", "-hls_time", "4", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4",
+  "-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", "{dir}/seg%03d.m4s", "{dir}/index.m3u8"].
+
+# every picture in one ffmpeg run: a split of the source, scaled for each
+# rendition and for the progressive MP4
+encodeVideo : Job -> Source -> String -> String -> List Rung -> Result String String .
+encodeVideo job src work input rungs =
+  n = L.length rungs;
+  prog = progressiveOf rungs;
+  splits = strJoin "" (L.map (fn i -> "[s{i}]") (L.range 0 n));
+  scales = L.indexedMap (fn i r -> "[s{i}]scale=-2:{r.height}[v{i}]") rungs;
+  graph = S.join ";" (L.append ("[0:v]split={n + 1}{splits}" :: scales) ["[s{n}]scale=-2:{prog.height}[vp]"]);
+  outputs = L.concat (L.indexedMap (fn i r -> L.concat [["-map", "[v{i}]"], h264 src r, ["-an"], hls "{work}/{r.name}"]) rungs);
+  progressive = L.concat [["-map", "[vp]", "-map", "0:a:0?"], h264 src prog, aacArgs, ["-movflags", "+faststart", "{work}/progressive.mp4"]];
+  ffmpeg job (L.concat [["-i", input, "-filter_complex", graph], outputs, progressive]).
+
+# seconds as ffmpeg reads them, from ms
+seconds : Int -> String .
+seconds ms = "{ms / 1000}.{S.padLeft 3 "0" "{ms % 1000}"}".
+
+encodeAudio : Job -> Source -> String -> String -> Result String String .
+encodeAudio job src work input =
+  from = if src.audio then ["-i", input, "-map", "0:a:0"]
+    else ["-f", "lavfi", "-t", seconds src.durationMs, "-i", "anullsrc=r=48000:cl=stereo"];
+  ffmpeg job (L.concat [from, ["-vn"], aacArgs, hls "{work}/audio"]).
+
+encodePoster : Job -> Source -> String -> String -> Result String String .
+encodePoster job src work input =
+  at = if src.durationMs / 2 < 1000 then src.durationMs / 2 else 1000;
+  h = even (if src.height > 720 then 720 else src.height);
+  ffmpeg job ["-ss", seconds at, "-i", input, "-frames:v", "1", "-vf", "scale=-2:{h}", "-q:v", "3", "{work}/poster.jpg"].
+
+# ---- playlists --------------------------------------------------------------------------------
+
+# the segment files a media playlist names, with their durations in ms
+segmentsOf : String -> List (String, Int) .
+segmentsOf playlist =
+  lines = L.filter (fn l -> l != "") (L.map S.trim (S.split "\n" playlist));
+  final = L.fold (fn st l -> case st of (pending, out) ->
+      if S.startsWith "#EXTINF:" l then (millis (case S.split "," (S.dropLeft 8 l) of x :: _ -> x | Nil -> ""), out)
+      else if S.startsWith "#" l then (pending, out)
+      else (0, (l, pending) :: out)) (0, Nil) lines;
+  case final of (_, acc) -> L.reverse acc.
+
+# (peak, average) bit/s over a rendition's segments
+rates : String -> String -> (Int, Int) .
+rates dir playlist =
+  pairs = L.map (fn s -> case s of (name, ms) -> (R.withDefault 0 (F.size "{dir}/{name}"), ms)) (segmentsOf playlist);
+  peak = L.fold (fn m p -> case p of (bytes, ms) -> if ms > 0 and bytes * 8000 / ms > m then bytes * 8000 / ms else m) 0 pairs;
+  bits = L.fold (fn t p -> case p of (bytes, _) -> t + bytes * 8) 0 pairs;
+  ms = L.fold (fn t p -> case p of (_, d) -> t + d) 0 pairs;
+  (peak, if ms > 0 then bits * 1000 / ms else 0).
+
+# store files: (path, hash) for each, or the first failure
+putAll : Store.Store -> List String -> Result (List (String, String)) String .
+putAll store paths = R.traverse (fn p -> case Store.putFile store O.None p of
+    Ok h -> Ok (p, h)
+  | Err why -> Err "cannot store {p}: {why}") paths.
+
+hashOf : List (String, String) -> String -> String .
+hashOf hashes path = case L.find (fn hp -> case hp of (p, _) -> p == path) hashes of
+    O.Some (_, h) -> h
+  | O.None -> "".
+
+# a media playlist naming its init segment and segments by hash
+rewrite : String -> List (String, String) -> String -> String .
+rewrite dir hashes playlist = S.join "\n" (L.map (fn l ->
+    if S.startsWith "#EXT-X-MAP:URI=\"" l then "#EXT-X-MAP:URI=\"{hashOf hashes "{dir}/init.mp4"}\""
+    else if l == "" or S.startsWith "#" l then l
+    else hashOf hashes "{dir}/{S.trim l}") (S.split "\n" playlist)).
+
+# a rendition directory's files: its init segment, then its segments
+filesOf : String -> Result (List String) String .
+filesOf dir = case F.readText "{dir}/index.m3u8" of
+    Err why -> Err "ffmpeg left no playlist in {dir}: {why}"
+  | Ok t -> Ok ("{dir}/init.mp4" :: L.map (fn s -> case s of (name, _) -> "{dir}/{name}") (segmentsOf t)).
+
+codecsOf : String -> Result { kind : String, codecs : String, width : Int, height : Int, channels : Int, rate : Int } String .
+codecsOf init = case F.readBytes init of
+    Err why -> Err "cannot read {init}: {why}"
+  | Ok bytes -> (case Mp4.probe bytes of Ok t -> Ok t | Err why -> Err "{init}: {why}").
+
+frameRate : Int -> String .
+frameRate fps1000 = "{fps1000 / 1000}.{S.padLeft 3 "0" "{fps1000 % 1000}"}".
+
+# one EXT-X-STREAM-INF entry; BANDWIDTH counts the sound the variant plays too
+variant : String -> Source -> List (String, String) -> String -> (Int, Int) -> Rung -> Result String String .
+variant work src lists audioCodecs audio r =
+  d = "{work}/{r.name}";
+  next (codecsOf "{d}/init.mp4") (fn t ->
+    next (case F.readText "{d}/index.m3u8" of Ok x -> Ok x | Err why -> Err why) (fn playlist ->
+      (peak, average) = rates d playlist;
+      (apeak, aaverage) = audio;
+      rateAttr = if src.fps1000 > 0 then ",FRAME-RATE={frameRate src.fps1000}" else "";
+      Ok (S.join "\n" [
+        "#EXT-X-STREAM-INF:BANDWIDTH={peak + apeak},AVERAGE-BANDWIDTH={average + aaverage},RESOLUTION={t.width}x{t.height}{rateAttr},CODECS=\"{t.codecs},{audioCodecs}\",AUDIO=\"aac\"",
+        hashOf lists "{d}/hashed.m3u8"]))).
+
+# ---- the run ------------------------------------------------------------------------------------
+
+pointerOf : Job -> Source -> String -> String -> String -> J.Json .
+pointerOf job src manifest progressive poster = J.JObj [
+  ("format", J.JNum 1), ("id", J.JStr job.id), ("title", J.JStr job.title), ("uploader", J.JStr job.uploader),
+  ("account", J.JStr job.account), ("duration_ms", J.JNum src.durationMs), ("state", J.JStr "ready"),
+  ("manifest", J.JStr manifest), ("progressive", J.JStr progressive), ("poster", J.JStr poster)].
+
+publish : Job -> Store.Store -> String -> Source -> List Rung -> Result String String .
+publish job store work src rungs =
+  dirs = L.append (L.map (fn r -> "{work}/{r.name}") rungs) ["{work}/audio"];
+  next (stage job "storing the objects") (fn _ ->
+  next (R.traverse filesOf dirs) (fn fileLists ->
+  next (putAll store (L.append (L.concat fileLists) ["{work}/progressive.mp4", "{work}/poster.jpg"])) (fn hashes ->
+  next (R.traverse (fn d -> case F.readText "{d}/index.m3u8" of
+      Err why -> Err why
+    | Ok t -> (case F.writeText "{d}/hashed.m3u8" (rewrite d hashes t) of Ok _ -> Ok "{d}/hashed.m3u8" | Err why -> Err why)) dirs) (fn hashedPaths ->
+  next (putAll store hashedPaths) (fn lists ->
+  next (codecsOf "{work}/audio/init.mp4") (fn audioT ->
+  next (case F.readText "{work}/audio/index.m3u8" of Ok t -> Ok (rates "{work}/audio" t) | Err why -> Err why) (fn audio ->
+  next (R.traverse (fn r -> variant work src lists audioT.codecs audio r) rungs) (fn variants ->
+    master = S.join "\n" (L.append [
+      "#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS",
+      "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"Sound\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",URI=\"{hashOf lists "{work}/audio/hashed.m3u8"}\""]
+      (L.append variants [""]));
+    next (case F.writeText "{work}/master.m3u8" master of Ok _ -> Ok Unit | Err why -> Err why) (fn _ ->
+    next (putAll store ["{work}/master.m3u8"]) (fn m ->
+      pointer = pointerOf job src (hashOf m "{work}/master.m3u8") (hashOf hashes "{work}/progressive.mp4") (hashOf hashes "{work}/poster.jpg");
+      path = Catalogue.pointerPath job.root job.id;
+      next (case F.create (P.join job.root "videos") of Ok _ -> Ok Unit | Err why -> Err "cannot create {job.root}/videos: {why}") (fn _ ->
+      if F.exists path then Err "a video called {job.id} appeared while this one was being made"
+      else next (case F.writeText "{path}.part" (strcat (J.pretty pointer) "\n") of Ok _ -> Ok Unit | Err why -> Err "cannot write {path}: {why}") (fn _ ->
+      case F.rename "{path}.part" path of Ok _ -> Ok job.id | Err why -> Err "cannot rename {path}: {why}")))))))))))).
+
+# the work, without the status file's last line
+work : Job -> String -> Result String String .
+work job dir =
+  input = if job.base64 then "{dir}/source" else job.source;
+  if not (Catalogue.validId job.id) then Err "\"{job.id}\" is not a video ID (letters, digits, '-' and '_')"
+  else if F.exists (Catalogue.pointerPath job.root job.id) then Err "there is already a video called {job.id}"
+  else
+  next (case Store.open job.root of Ok s -> Ok s | Err why -> Err why) (fn store ->
+  next (case F.create dir of Ok _ -> Ok Unit | Err why -> Err "cannot create {dir}: {why}") (fn _ ->
+  next (if job.base64 then next (stage job "receiving the file") (fn _ -> decodeFile job.source input) else Ok Unit) (fn _ ->
+  next (stage job "checking that it is a video") (fn _ ->
+  next (probe job input) (fn src ->
+    rungs = rungsFor src.height;
+    next (stage job "encoding {S.join ", " (L.map (fn r -> "{r.height}p") rungs)} ({seconds src.durationMs} s of video)") (fn _ ->
+    next (case R.traverse (fn r -> F.create "{dir}/{r.name}") rungs of Ok _ -> Ok Unit | Err why -> Err why) (fn _ ->
+    next (case F.create "{dir}/audio" of Ok _ -> Ok Unit | Err why -> Err why) (fn _ ->
+    next (encodeVideo job src dir input rungs) (fn _ ->
+    next (stage job "encoding the sound and the poster") (fn _ ->
+    next (encodeAudio job src dir input) (fn _ ->
+    next (encodePoster job src dir input) (fn _ ->
+      publish job store dir src rungs)))))))))))).
+
+# ingest the job; the status file ends with "done ID" or "failed REASON"
+run : Job -> Result String String .
+run job =
+  dir = P.join (P.join job.root "tmp") "ingest-{job.id}-{Sys.timeUs Unit}";
+  result = work job dir;
+  _ = (if job.keepWork then Ok Unit else F.removeAll dir);
+  _ = say job.status (case result of Ok id -> "done {id}" | Err why -> "failed {why}");
+  result.
+
+# ---- video IDs from titles ------------------------------------------------------------------------
+
+# a title as an ID: lower-case ASCII letters and digits, runs of anything else
+# as one '-', none at either end; "video" when nothing is left. At most 240
+# bytes, so a "-N" suffix still fits catalogue.fpr's 250 (the file system's
+# name limit less ".json").
+slug : String -> String .
+slug title =
+  pieces = L.map (fn i ->
+      c = charAt title i;
+      if (c >= 97 and c <= 122) or (c >= 48 and c <= 57) then chr c
+      else if c >= 65 and c <= 90 then chr (c + 32)
+      else "-") (L.range 0 (strlen title - 1));
+  collapsed = L.fold (fn acc p -> if p == "-" and S.endsWith "-" acc then acc else strcat acc p) "" pieces;
+  trimmed = trimDashes (S.left 240 (trimDashes collapsed));
+  if trimmed == "" then "video" else trimmed.
+
+trimDashes : String -> String .
+trimDashes s =
+  a = L.fold (fn acc i -> if acc == i and charAt s i == 45 then i + 1 else acc) 0 (L.range 0 (strlen s - 1));
+  rest = S.dropLeft a s;
+  b = L.fold (fn acc i -> if acc == i and charAt rest (strlen rest - 1 - i) == 45 then i + 1 else acc) 0 (L.range 0 (strlen rest - 1));
+  S.left (strlen rest - b) rest.
+
+# the slug, or the slug with "-2", "-3", ... when `taken` says it is in use
+uniqueId : (String -> Bool) -> String -> String .
+uniqueId taken title =
+  base = slug title;
+  if not (taken base) then base
+  else
+    found = Sys.loop 2 (fn n -> if taken "{base}-{n}" then (True, n + 1) else (False, n));
+    "{base}-{found}".

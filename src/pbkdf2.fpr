@@ -1,0 +1,73 @@
+# pbkdf2.fpr -- HMAC-SHA256 (RFC 2104) and PBKDF2-HMAC-SHA256 (RFC 8018),
+# over std/digest, for the account passwords (accounts.fpr).
+#
+#   Pbkdf2.hmac key message                      # 32 bytes
+#   Pbkdf2.derive password salt iterations 32    # 32 bytes, the stored hash
+#   Pbkdf2.same a b                              # equality that reads every byte
+#
+# std has SHA-256 but no HMAC or password hash (std/digest.fpr says a password
+# hash "would be a different function"), so they are here. The two keyed
+# states (the key XOR ipad and XOR opad, one block each) are computed once per
+# derivation and reused: std/sha's state is an immutable value, so every
+# iteration costs two compressions. On an M4 that is about 4.5 us an
+# iteration (tests/accounts.fpr checks the vectors).
+#
+# (No signature names std/sha's State: a base program cannot, README "The
+# digest's state type cannot be named"; the helpers that hold one go without.)
+
+D = use "std/digest".
+L = use "std/list".
+
+# the key as one 64-byte block: hashed first when it is longer, then padded with zeros
+block : String -> String .
+block key =
+  k = if strlen key > 64 then D.finishBytes (D.update key D.init) else key;
+  strcat k (strJoin "" (L.map (fn i -> chr 0) (L.range 1 (64 - strlen k)))).
+
+# every byte of `s` XOR `pad`
+xorByte : Int -> String -> String .
+xorByte pad s = strJoin "" (L.map (fn i -> chr (bxor (charAt s i) pad)) (L.range 0 (strlen s - 1))).
+
+# a and b XOR each other, byte by byte (the same length)
+xorBytes : String -> String -> String .
+xorBytes a b = strJoin "" (L.map (fn i -> chr (bxor (charAt a i) (charAt b i))) (L.range 0 (strlen a - 1))).
+
+# the inner and outer states of HMAC under `key`
+keyed key =
+  k = block key;
+  (D.update (xorByte 54 k) D.init, D.update (xorByte 92 k) D.init).
+
+macWith states message = case states of (inner, outer) ->
+  D.finishBytes (D.update (D.finishBytes (D.update message inner)) outer).
+
+hmac : String -> String -> String .
+hmac key message = macWith (keyed key) message.
+
+# a 32-bit block number, big-endian
+be32 : Int -> String .
+be32 n = strJoin "" [chr (band (n / 16777216) 255), chr (band (n / 65536) 255), chr (band (n / 256) 255), chr (band n 255)].
+
+# T_i of RFC 8018 section 5.2: U_1 XOR U_2 XOR ... XOR U_c
+blockOf states salt iterations i =
+  u1 = macWith states (strcat salt (be32 i));
+  final = Sys.loop (1, u1, u1) (fn acc -> case acc of
+    (n, u, t) -> if n >= iterations then (False, acc)
+      else
+        next = macWith states u;
+        (True, (n + 1, next, xorBytes t next)));
+  case final of (_, _, t) -> t.
+
+# PBKDF2-HMAC-SHA256: `length` bytes derived from the password and salt.
+derive : String -> String -> (iterations : Int | iterations >= 1) -> (length : Int | length >= 1) -> String .
+derive password salt iterations length =
+  states = keyed password;
+  blocks = (length + 31) / 32;
+  substr (strJoin "" (L.map (fn i -> blockOf states salt iterations i) (L.range 1 blocks))) 0 length.
+
+# equal strings, comparing every byte whatever the first difference (the time
+# depends on the lengths only, which for a stored hash are fixed)
+same : String -> String -> Bool .
+same a b =
+  n = if strlen a > strlen b then strlen a else strlen b;
+  diff = L.fold (fn acc i -> bor acc (bxor (if i < strlen a then charAt a i else 256) (if i < strlen b then charAt b i else 512))) 0 (L.range 0 (n - 1));
+  diff == 0 and strlen a == strlen b.

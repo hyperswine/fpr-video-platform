@@ -3,6 +3,10 @@ profile extbase.
 # watch page. No HTML, CSS or JavaScript here: std/ui lays the pages out,
 # std/media draws the video, its controls and its engine.
 #
+# Every page has a header: the list of videos on the left; on the right the
+# signed-in account's name, Upload and Sign out, or Sign in. `/signin` and
+# `/upload` are the account pages (app.fpr has what they do).
+#
 # The watch page shows the video (Media.screen: the engine and std's controls
 # with scripts, the browser's own controls and the progressive MP4 without),
 # its title, uploader and plays, a link to the MP4 and one back to the list.
@@ -16,12 +20,13 @@ Catalogue = use "catalogue".
 Media = use "std/media".
 UI = use "std/ui".
 G = use "std/view".
+B = use "std/browser".
 S = use "std/string".
 L = use "std/list".
 O = use "std/option".
 
 # where a session's page is
-Page = Type (Index | Watch String | Missing String).
+Page = Type (Index | Watch String | SignInPage | UploadPage | Missing String).
 
 # the page an address names
 pageAt : String -> Page .
@@ -30,11 +35,49 @@ pageAt url =
   path = if at < 0 then url else S.left at url;
   rest = S.dropLeft 7 path;
   if path == "/" then Index
+  else if path == "/signin" then SignInPage
+  else if path == "/upload" then UploadPage
   else if S.startsWith "/watch/" path and rest != "" and strIndexOf "/" rest < 0 then Watch rest
   else Missing path.
 
 # the client's own state: the player record std/media keeps current
 Client = Record { player : Media.Player }.
+
+# what every page holds for the account: the device's token (put in the hidden
+# input by std/browser's storage script, from localStorage), the sign-in form
+# and the upload's title. Mirrored to the server (Live.SyncClientState), except
+# the password, which std/live never mirrors as typed: it travels only as a
+# sign-in's argument.
+Acct = Record { tok : String, user : String, pw : String, title : String }.
+acct : Acct .
+acct = { tok = "", user = "", pw = "", title = "" }.
+
+# THE APPLICATION'S MESSAGES (app.fpr's update reads them). They are declared
+# here, beside Acct, because a message field cannot be typed with another
+# module's record (README, "Records across modules").
+#   Arrive url                std/live's route
+#   Saw id state              std/media's report of the player's transitions
+#   Rescan, Scanned raw       the catalogue read again (driver only: sid 0)
+#   Mirror acct               the page's account state, every 300 ms when it changed
+#   SignIn user password      the sign-in form; SignOut the header's button
+#   Picked "name:base64"      the file picker's file (std/view's uploadWith)
+#   Upload title              the Upload button
+# and the answers of the work the driver does for update (sid 0 only):
+#   Verified sid user name salt token    a sign-in checked ("" name: refused)
+#   Resumed sid token user name          a remembered device checked ("" user: not known)
+#   Stored sid key name bytes why        an upload written to ROOT/tmp ("" why: kept)
+#   Launched key why                     an ingest process started ("" why: started)
+#   Poll, Polled key status              an ingest's status file read
+#   Noted why                            a journal append's failure ("" when none)
+Msg = Type (Arrive String | Saw String String | Rescan | Scanned (List (String, String, Int))
+  | Mirror Acct | SignIn String String | SignOut | Picked String | Upload String
+  | Verified Int String String String String | Resumed Int String String String
+  | Stored Int Int String Int String | Launched Int String | Poll | Polled Int String | Noted String).
+
+codec = @Msg.
+
+# the hidden input the storage script fills
+tokenHook = B.Attribute "data-device-token".
 
 object : String -> String .
 object h = "/o/{h}".
@@ -55,12 +98,26 @@ plays n = if n == 1 then "1 play" else "{n} plays".
 
 
 
-frame : List G.Node -> G.Node .
-frame kids = UI.page UI.day { UI.stack | gap = 4, pad = 4, fill = UI.Broad } kids.
+# the page around `kids`: the account's client state, the hidden token, the header.
+# `who` is the signed-in display name ("" when nobody is)
+frame : String -> List G.Node -> G.Node .
+frame who kids = UI.page UI.day { UI.stack | gap = 4, pad = 4, fill = UI.Broad } [
+  UI.vstackWith { UI.stack | gap = 4 } (G.locals @Acct acct) (
+    UI.input { UI.field | kind = UI.HiddenField } [G.bind @Acct.tok, B.mark tokenHook ""] ::
+    header who :: kids)].
+
+header : String -> G.Node .
+header who = UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } (L.append [
+  UI.link { UI.txt | size = UI.Heading, tone = UI.Ink } "/" "Videos",
+  UI.space Unit]
+  (if who == "" then [UI.link { UI.txt | tone = UI.Accent } "/signin" "Sign in"]
+   else [UI.text { UI.txt | tone = UI.Muted } who,
+         UI.link { UI.txt | tone = UI.Accent } "/upload" "Upload",
+         UI.button UI.btn [G.send codec SignOut] "Sign out"])).
 
 # ---- the list of videos ---------------------------------------------------------------
 
-index videos = frame [
+index who videos = frame who [
   UI.label { UI.txt | size = UI.Title } "Videos",
   if videos == Nil then UI.text { UI.txt | tone = UI.Muted } "No videos yet: fpr sol tools/ingest.sol makes the sample."
   else UI.vstack { UI.stack | gap = 3 } (L.map row videos)].
@@ -75,7 +132,7 @@ row v = UI.hstack { UI.stack | gap = 3, align = UI.Center } [
 # ---- the watch page -------------------------------------------------------------------
 
 # `engine` is std/media's, built for ladders of up to `most` renditions
-watch engine most entry count = frame [
+watch who engine most entry count = frame who [
   UI.vstackWith { UI.stack | gap = 3 } (G.locals @Client { player = Media.initial engine (videoOf entry) })
     (L.append (player engine most entry) [
       UI.label { UI.txt | size = UI.Title } entry.title,
@@ -94,8 +151,66 @@ player engine most entry =
       "This video has {entry.rungs} renditions and the player was built for at most {most}: restart vp serve to play it adaptively. The MP4 below plays as it is."]
   else [Media.screen @Client.player (videoOf entry) (Media.controls engine @Client.player)].
 
-missing : String -> G.Node .
-missing what = frame [
+missing : String -> String -> G.Node .
+missing who what = frame who [
   UI.label { UI.txt | size = UI.Title } "Not found",
   UI.text UI.txt what,
   UI.link { UI.txt | tone = UI.Accent } "/" "All videos"].
+
+# ---- signing in ------------------------------------------------------------------------
+
+# `notice`: what the last attempt came to ("" before any)
+signin : String -> String -> G.Node .
+signin who notice =
+  if who != "" then frame who [
+    UI.label { UI.txt | size = UI.Title } "Signed in",
+    UI.text UI.txt "You are signed in as {who}.",
+    UI.link { UI.txt | tone = UI.Accent } "/upload" "Upload a video"]
+  else frame "" [
+    UI.label { UI.txt | size = UI.Title } "Sign in",
+    UI.text { UI.txt | tone = UI.Muted } "Accounts are made on the server: there is no sign-up.",
+    UI.labelled "Username" (UI.input { UI.field | suggest = "username", caps = False, spell = False } [G.bind @Acct.user]),
+    UI.labelled "Password" (UI.input { UI.field | kind = UI.Password, suggest = "current-password" }
+      [G.bind @Acct.pw, G.enterWith2 codec SignIn @Acct.user @Acct.pw]),
+    UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
+      UI.button { UI.btn | kind = UI.Primary, tall = True } [G.sendWith2 codec SignIn @Acct.user @Acct.pw] "Sign in",
+      UI.text { UI.txt | tone = UI.Muted } notice]].
+
+# ---- uploading -------------------------------------------------------------------------
+
+# a job as the upload page shows it: (title, video ID, state, detail, how many are ahead of it)
+uploadPage : String -> Int -> String -> List (String, String, String, String, Int) -> G.Node .
+uploadPage who maxMb note jobs =
+  if who == "" then frame "" [
+    UI.label { UI.txt | size = UI.Title } "Upload",
+    UI.text UI.txt "Sign in to upload videos.",
+    UI.link { UI.txt | tone = UI.Accent } "/signin" "Sign in"]
+  else frame who (L.append [
+    UI.label { UI.txt | size = UI.Title } "Upload a video",
+    UI.text { UI.txt | tone = UI.Muted }
+      "A video file of up to {maxMb} MB, in any format ffmpeg reads (MP4, MOV, WebM, MKV...). Choosing the file sends it; Upload then publishes it under the title. One video is processed at a time: the others wait their turn.",
+    UI.labelled "Title" (UI.input UI.field [G.bind @Acct.title]),
+    UI.labelled "File" (UI.input UI.field [G.Att "accept" "video/*", G.uploadWith codec (Picked "")]),
+    UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
+      UI.button { UI.btn | kind = UI.Primary, tall = True } [G.sendWith codec Upload @Acct.title] "Upload",
+      UI.text { UI.txt | tone = UI.Muted } note]]
+    (if jobs == Nil then Nil else [
+      UI.label { UI.txt | size = UI.Heading } "Your uploads",
+      UI.vstack { UI.stack | gap = 2 } (L.map jobRow jobs)])).
+
+jobRow : (String, String, String, String, Int) -> G.Node .
+jobRow j = case j of (title, id, state, detail, ahead) ->
+  UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
+    UI.text { UI.txt | size = UI.Strong } title,
+    (if state == "done" then UI.link { UI.txt | tone = UI.Accent } "/watch/{id}" "Done: watch it"
+     else if state == "failed" then UI.text { UI.txt | tone = UI.Danger } "Failed: {detail}"
+     else if state == "processing" then UI.text { UI.txt | tone = UI.Muted } "Processing: {detail}"
+     else UI.text { UI.txt | tone = UI.Muted } (if ahead == 0 then "Queued: next" else "Queued: {ahead} ahead of it"))].
+
+# what the server puts in a page's account state: the device's token after a
+# sign-in ("" after a sign-out), the password field emptied; the title emptied
+remember : String -> List (String, String) .
+remember token = [G.assign @Acct.tok token, G.assign @Acct.pw ""].
+
+clearTitle : List (String, String) .
+clearTitle = [G.assign @Acct.title ""].

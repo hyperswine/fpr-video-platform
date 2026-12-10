@@ -1,0 +1,179 @@
+profile extbase.
+# Accounts without a server: HMAC-SHA256 and PBKDF2-HMAC-SHA256 against their
+# published vectors, adding and checking accounts in a scratch root, signed-in
+# devices, the brake on guessing; and the pure parts of an upload: video IDs
+# from titles, the ladder for a source's height, reading ffprobe's answer.
+Pbkdf2 = use "../src/pbkdf2".
+Accounts = use "../src/accounts".
+Ingest = use "../src/ingest".
+App = use "../src/app".
+Catalogue = use "../src/catalogue".
+Test = use "std/test".
+PR = use "std/program".
+E = use "std/encoding".
+F = use "std/file".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+
+bytes : Int -> Int -> String .
+bytes n b = strJoin "" (L.map (fn i -> chr b) (L.range 1 n)).
+
+hmacHex key msg = E.hex (Pbkdf2.hmac key msg).
+derived p s c n = E.hex (Pbkdf2.derive p s c n).
+
+usernameOf : O.Option { username : String, name : String, salt : String, iterations : Int, hash : String, at : Int } -> String .
+usernameOf r = case r of O.Some a -> a.username | O.None -> "".
+
+isErr : Result a String -> Bool .
+isErr r = case r of Ok _ -> False | Err _ -> True.
+
+errText : Result a String -> String .
+errText r = case r of Ok _ -> "" | Err why -> why.
+
+heightOf r = r.height.
+
+rungs h = L.map (fn r -> (r.height, r.kbps)) (Ingest.rungsFor h).
+
+probeJson streams format = "\{\"streams\": [{streams}], \"format\": {format}}".
+videoStream = "\{\"codec_type\": \"video\", \"width\": 960, \"height\": 660, \"avg_frame_rate\": \"30000/1001\", \"r_frame_rate\": \"30/1\", \"disposition\": \{\"attached_pic\": 0}}".
+audioStream = "\{\"codec_type\": \"audio\", \"channels\": 2}".
+coverStream = "\{\"codec_type\": \"video\", \"width\": 600, \"height\": 600, \"disposition\": \{\"attached_pic\": 1}}".
+movFormat = "\{\"format_name\": \"mov,mp4,m4a,3gp,3g2,mj2\", \"duration\": \"139.066667\"}".
+
+main =
+  root = "build/test-accounts-{Sys.timeUs Unit}";
+  added = Accounts.add root "ada" "Ada Lovelace" "correct horse" 1000 100;
+  again = Accounts.add root "ada" "Someone Else" "x" 1000 101;
+  badName = Accounts.add root "Ada!" "Ada" "x" 1000 102;
+  badDisplay = Accounts.add root "bob" "   " "x" 1000 103;
+  empty = Accounts.add root "bob" "Bob" "" 1000 104;
+  bob = Accounts.add root "bob" "Bob" "hunter2" 1200 105;
+  accounts = case Accounts.load root of Ok a -> a | Err why -> error why;
+  right = Accounts.verify accounts "ada" "correct horse" 1000;
+  wrong = Accounts.verify accounts "ada" "correct horsE" 1000;
+  nobody = Accounts.verify accounts "carol" "correct horse" 1000;
+  bobRight = Accounts.verify accounts "bob" "hunter2" 1000;
+  adaSalt = case Accounts.find "ada" accounts of O.Some a -> a.salt | O.None -> "";
+  changed = Accounts.passwd root "ada" "battery staple" 1500 200;
+  missingPasswd = Accounts.passwd root "carol" "x" 1000 201;
+  after = case Accounts.load root of Ok a -> a | Err why -> error why;
+  oldPassword = Accounts.verify after "ada" "correct horse" 1000;
+  newPassword = Accounts.verify after "ada" "battery staple" 1000;
+  adaAfter = Accounts.find "ada" after;
+  # junk lines in the file are skipped, the last line for a name wins
+  _ = F.appendText (Accounts.accountsPath root) "not json\n\{\"op\":\"other\"}\n\n";
+  withJunk = case Accounts.load root of Ok a -> a | Err why -> error why;
+  noFile = Accounts.load "{root}/nowhere";
+  # devices
+  tokA = "aaaa";
+  tokB = "bbbb";
+  devices = Accounts.devicesOf [
+    Accounts.inLine { token = Accounts.tokenHash tokA, username = "bob", salt = (case Accounts.find "bob" after of O.Some a -> a.salt | O.None -> ""), at = 1000 },
+    Accounts.inLine { token = Accounts.tokenHash tokB, username = "bob", salt = "old", at = 1000 },
+    Accounts.inLine { token = Accounts.tokenHash "cccc", username = "bob", salt = "x", at = 1000 },
+    Accounts.outLine (Accounts.tokenHash "cccc") 1001];
+  oldSaltDevices = Accounts.devicesOf [Accounts.inLine { token = Accounts.tokenHash tokA, username = "ada", salt = adaSalt, at = 1000 }];
+  # the brake: 3 failures in 60 s
+  b = { limit = 3, window = 60 };
+  f1 = Accounts.fail b 100 "ada" 7 Nil;
+  f2 = Accounts.fail b 110 "ada" 8 f1;
+  f3 = Accounts.fail b 120 "ada" 9 f2;
+  t3 = Accounts.fail b 120 "x" 7 (Accounts.fail b 110 "y" 7 f1);
+  _ = F.removeAll root;
+  PR.exit (Test.run [
+    # RFC 4231, test cases 1, 2 and 6
+    Test.equal "HMAC-SHA256, RFC 4231 case 1" "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7" (hmacHex (bytes 20 11) "Hi There"),
+    Test.equal "HMAC-SHA256, RFC 4231 case 2" "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" (hmacHex "Jefe" "what do ya want for nothing?"),
+    Test.equal "HMAC-SHA256, RFC 4231 case 6 (a key longer than a block)" "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+      (hmacHex (bytes 131 170) "Test Using Larger Than Block-Size Key - Hash Key First"),
+    # PBKDF2-HMAC-SHA256 (RFC 7914 section 11's inputs; the c = 1, 2, 4096 values are the widely published ones)
+    Test.equal "PBKDF2, c = 1" "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b" (derived "password" "salt" 1 32),
+    Test.equal "PBKDF2, c = 2" "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43" (derived "password" "salt" 2 32),
+    Test.equal "PBKDF2, c = 4096" "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a" (derived "password" "salt" 4096 32),
+    Test.equal "PBKDF2, 40 bytes (two blocks)" "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9"
+      (derived "passwordPASSWORDpassword" "saltSALTsaltSALTsaltSALTsaltSALTsalt" 4096 40),
+    Test.equal "RFC 7914 section 11, P = \"passwd\", c = 1, 64 bytes"
+      "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"
+      (derived "passwd" "salt" 1 64),
+    Test.that "same: equal strings" (Pbkdf2.same "abcdef" "abcdef"),
+    Test.that "same: one byte differs" (not (Pbkdf2.same "abcdef" "abcdeF")),
+    Test.that "same: a prefix is not the same" (not (Pbkdf2.same "abc" "abcdef")),
+    Test.that "same: empty is empty" (Pbkdf2.same "" ""),
+    Test.that "same: empty is not a NUL byte" (not (Pbkdf2.same "" (chr 0))),
+    # names
+    Test.that "a username: lower-case letters, digits, . _ -" (Accounts.validUsername "terra-ii_bot.2"),
+    Test.that "not a username: upper case" (not (Accounts.validUsername "Ada")),
+    Test.that "not a username: a leading dash" (not (Accounts.validUsername "-ada")),
+    Test.that "not a username: a space" (not (Accounts.validUsername "a b")),
+    Test.that "not a username: empty" (not (Accounts.validUsername "")),
+    # the file
+    Test.equal "add: the account" "ada" (case added of Ok a -> a.username | Err why -> why),
+    Test.equal "add: the iterations are stored" 1000 (case added of Ok a -> a.iterations | Err _ -> 0),
+    Test.equal "add: a 16-byte salt" 32 (case added of Ok a -> strlen a.salt | Err _ -> 0),
+    Test.that "add: the hash is not the password" (case added of Ok a -> not (S.contains "correct horse" a.hash) and strlen a.hash == 64 | Err _ -> False),
+    Test.that "add: a taken name is refused" (isErr again and S.contains "already" (errText again)),
+    Test.that "add: an invalid username is refused" (isErr badName),
+    Test.that "add: a blank display name is refused" (isErr badDisplay),
+    Test.that "add: an empty password is refused" (isErr empty),
+    Test.equal "add: a second account" "bob" (case bob of Ok a -> a.username | Err why -> why),
+    Test.equal "two accounts, in the order added" ["ada", "bob"] (L.map (fn a -> a.username) accounts),
+    Test.equal "verify: the right password" "ada" (usernameOf right),
+    Test.equal "verify: the right display name" "Ada Lovelace" (case right of O.Some a -> a.name | O.None -> ""),
+    Test.equal "verify: a wrong password" "" (usernameOf wrong),
+    Test.equal "verify: a name with no account" "" (usernameOf nobody),
+    Test.equal "verify: each account at its own iterations" "bob" (usernameOf bobRight),
+    Test.that "passwd: changed" (not (isErr changed)),
+    Test.that "passwd: a name with no account is refused" (isErr missingPasswd),
+    Test.equal "passwd: the old password no longer works" "" (usernameOf oldPassword),
+    Test.equal "passwd: the new one does" "ada" (usernameOf newPassword),
+    Test.that "passwd: a new salt, the name kept, the new count" (case adaAfter of O.Some a -> a.salt != adaSalt and a.name == "Ada Lovelace" and a.iterations == 1500 | O.None -> False),
+    Test.equal "passwd: still two accounts" 2 (L.length after),
+    Test.equal "junk lines are skipped" ["ada", "bob"] (L.map (fn a -> a.username) withJunk),
+    Test.equal "no file: no accounts" (Ok 0) (case noFile of Ok a -> Ok (L.length a) | Err why -> Err why),
+    # devices
+    Test.equal "devices: signed out ones are gone" 2 (L.length devices),
+    Test.equal "resume: a known token" "bob" (usernameOf (Accounts.resume devices after 30 2000 tokA)),
+    Test.equal "resume: an unknown token" "" (usernameOf (Accounts.resume devices after 30 2000 "dddd")),
+    Test.equal "resume: a token signed in under an old password" "" (usernameOf (Accounts.resume devices after 30 2000 tokB)),
+    Test.equal "resume: a token older than the days allowed" "" (usernameOf (Accounts.resume devices after 30 (1000 + 31 * 86400) tokA)),
+    Test.equal "resume: a new password ends the devices of the old one" "" (usernameOf (Accounts.resume oldSaltDevices after 30 2000 tokA)),
+    # the brake
+    Test.equal "brake: two failures, no wait" 0 (Accounts.waitFor b 115 f2 "user:ada"),
+    Test.equal "brake: three failures, until the first is a window old" 40 (Accounts.waitFor b 120 f3 "user:ada"),
+    Test.equal "brake: then free again" 0 (Accounts.waitFor b 160 f3 "user:ada"),
+    Test.equal "brake: another name is not held" 0 (Accounts.waitFor b 120 f3 "user:bob"),
+    Test.equal "brake: a tab that tried three names is held" 40 (Accounts.waitFor b 120 t3 "tab:7"),
+    Test.equal "brake: the wait in words" "2 minutes" (Accounts.waitText 61),
+    # video IDs
+    Test.equal "slug: words" "hiveform-vs-republic-vi" (Ingest.slug "Hiveform vs Republic VI"),
+    Test.equal "slug: punctuation and spaces collapse, none at the ends" "hello-world-2" (Ingest.slug "  --Hello,  World!! (2) "),
+    Test.equal "slug: nothing ASCII left" "video" (Ingest.slug "日本語"),
+    Test.that "slug: at most 240 bytes" (strlen (Ingest.slug (S.repeat 300 "ab ")) <= 240 and strlen (Ingest.slug (S.repeat 300 "abc")) == 240),
+    Test.that "slug: a valid video ID" (L.all (fn t -> Catalogue.validId (Ingest.slug t)) ["A", "日本", S.repeat 300 "x-", "a.b"]),
+    Test.equal "unique: free" "clip" (Ingest.uniqueId (fn id -> False) "Clip"),
+    Test.equal "unique: taken twice" "clip-3" (Ingest.uniqueId (fn id -> id == "clip" or id == "clip-2") "Clip"),
+    # the ladder
+    Test.equal "ladder: 960x660 -> 360p and 660p (cap by area)" [(360, 600), (660, 2100)] (rungs 660),
+    Test.equal "ladder: 720p" [(360, 600), (720, 2500)] (rungs 720),
+    Test.equal "ladder: 1080p and up stop at 1080p" [(360, 600), (720, 2500), (1080, 5000)] (rungs 2160),
+    Test.equal "ladder: an odd height is made even" [(360, 600), (720, 2500)] (rungs 721),
+    Test.equal "ladder: below 360p, one rung" [(240, 266)] (rungs 240),
+    Test.equal "progressive: the tallest at most 720p" 720 (heightOf (Ingest.progressiveOf (Ingest.rungsFor 1080))),
+    # ffprobe's answer
+    Test.equal "probe: a video with sound" (Ok (960, 660, 139066, 29970, True))
+      (case Ingest.sourceOf (probeJson (strJoin "," [videoStream, audioStream]) movFormat) of Ok s -> Ok (s.width, s.height, s.durationMs, s.fps1000, s.audio) | Err why -> Err why),
+    Test.equal "probe: without sound" (Ok False)
+      (case Ingest.sourceOf (probeJson videoStream movFormat) of Ok s -> Ok s.audio | Err why -> Err why),
+    Test.that "probe: sound only is not a video" (S.contains "no video stream" (errText (Ingest.sourceOf (probeJson audioStream movFormat)))),
+    Test.that "probe: a cover picture is not a video" (S.contains "no video stream" (errText (Ingest.sourceOf (probeJson (strJoin "," [coverStream, audioStream]) movFormat)))),
+    Test.that "probe: a still image is not a video" (S.contains "still image" (errText (Ingest.sourceOf (probeJson videoStream "\{\"format_name\": \"png_pipe\", \"duration\": \"0.04\"}")))),
+    Test.that "probe: no duration" (S.contains "no duration" (errText (Ingest.sourceOf (probeJson videoStream "\{\"format_name\": \"matroska\"}")))),
+    Test.equal "probe: ms from ffprobe's decimal" 47083 (Ingest.millis "47.083333"),
+    # the upload's size, read from its base64
+    Test.equal "upload size: padded twice" 4 (App.decodedSize "aGVsbA=="),
+    Test.equal "upload size: padded once" 5 (App.decodedSize "aGVsbG8="),
+    Test.equal "upload size: unpadded" 6 (App.decodedSize "aGVsbG8h"),
+    Test.equal "upload ceiling: what a 16 MiB message holds as base64" 12579840 App.uploadCeiling,
+    Test.equal "grouped" "12,345,678" (App.grouped 12345678)
+  ]).

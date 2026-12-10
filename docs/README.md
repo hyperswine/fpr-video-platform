@@ -15,3 +15,4 @@ when it changes.
 - [Video platform proposal](2026-12-01-VIDEO-PLATFORM-PROPOSAL.md) — the design (a copy of fprisc's draft 1); its status section says what is built and what is open.
 - [Milestone 1: static playback](2026-12-10-MILESTONE-1.md) — what milestone 1 built and decided, and what it measured.
 - [Milestone 2: milestone 1 on std/live](2026-12-10-MILESTONE-2-ON-STD-LIVE.md) — the port to std/live, std/ui and std/media with no hand-written web code: what changed and was deleted, checks and numbers.
+- [Accounts and uploads](2026-12-10-ACCOUNTS-AND-UPLOADS.md) — accounts made with `vp user`, `/signin`, `/upload` and `vp ingest`: design, threat model, flags, limits (std/live's 16 MiB message caps uploads at 12 MB), checks, what is not done.

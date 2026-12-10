@@ -1,0 +1,241 @@
+# accounts.fpr -- the accounts that may upload, their passwords, the devices
+# that stay signed in, and the brake on guessing.
+#
+# ACCOUNTS are ROOT/accounts.jsonl, one JSON object a line, written only by
+# `vp user` (main.fpr); the last line for a username wins:
+#
+#   {"op":"user","username":"ada","name":"Ada L.","salt":HEX,"iterations":600000,"hash":HEX,"at":1765400000}
+#
+# The hash is PBKDF2-HMAC-SHA256 (pbkdf2.fpr) of the password with a 16-byte
+# random salt, 32 bytes, at the iteration count the line names, so the count
+# can be raised later without breaking older lines. The server reads the file
+# again for every sign-in, so `vp user add` and `vp user passwd` take effect
+# at once, without a restart. There is no sign-up: accounts are made on the
+# server.
+#
+# SIGN-INS are ROOT/signins.jsonl (std/journal), written only by the server:
+#
+#   {"op":"in","token":SHA256HEX,"username":"ada","salt":HEX,"at":...}
+#   {"op":"out","token":SHA256HEX,"at":...}
+#
+# A device that signs in gets 32 random bytes (64 hex digits) as a token,
+# which the page keeps in localStorage; only the token's SHA-256 is written.
+# The line keeps the account's salt at the time: a new password (a new salt)
+# ends every device signed in under the old one. A token lasts `days` days.
+#
+# THE BRAKE. A failed sign-in counts against the username tried and against
+# the session (the browser tab) that tried it. When either has `limit`
+# failures within `window` seconds, sign-ins for it are refused until the
+# oldest of them is `window` seconds old. Usernames that do not exist count
+# the same as ones that do, and cost the same hashing, so neither the message
+# nor the time says which names exist.
+
+Pbkdf2 = use "pbkdf2".
+F = use "std/file".
+ST = use "std/stream".
+D = use "std/digest".
+E = use "std/encoding".
+J = use "std/jsondoc".
+P = use "std/path".
+Proc = use "std/proc".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+
+Account = Record { username : String, name : String, salt : String, iterations : Int, hash : String, at : Int }.
+
+# OWASP's 2023 figure for PBKDF2-HMAC-SHA256; about 2.8 s on an Apple M4
+defaultIterations = 600000.
+
+accountsPath : String -> String .
+accountsPath root = P.join root "accounts.jsonl".
+
+signinsPath : String -> String .
+signinsPath root = P.join root "signins.jsonl".
+
+# ---- names ------------------------------------------------------------------------
+
+# lower-case letters, digits, '.', '_' and '-', starting with a letter or digit
+validUsername : String -> Bool .
+validUsername u = strlen u > 0 and alnum (charAt u 0) and
+  S.allChars (fn c -> alnum c or c == 46 or c == 95 or c == 45) u.
+
+alnum : Int -> Bool .
+alnum c = (c >= 97 and c <= 122) or (c >= 48 and c <= 57).
+
+# a display name: not empty, no control characters
+validName : String -> Bool .
+validName n = strlen (S.trim n) > 0 and S.allChars (fn c -> c >= 32 and c != 127) n.
+
+# ---- randomness ---------------------------------------------------------------------
+
+# n bytes of the kernel's randomness
+randomBytes : Int -> Result String String .
+randomBytes n = case F.open "/dev/urandom" "r" of
+    Err why -> Err "no randomness: {why}"
+  | Ok st -> (case ST.read n st of
+      Ok bytes -> _ = ST.close st; if strlen bytes == n then Ok bytes else Err "no randomness: a short read"
+    | Err why -> _ = ST.close st; Err "no randomness: {why}").
+
+randomHex : Int -> Result String String .
+randomHex n = case randomBytes n of Ok b -> Ok (E.hex b) | Err why -> Err why.
+
+# ---- the hash -------------------------------------------------------------------------
+
+# the stored hash of a password, as hex
+hashOf : String -> String -> Int -> String .
+hashOf password saltHex iterations =
+  salt = case E.fromHex saltHex of Ok b -> b | Err _ -> saltHex;
+  E.hex (Pbkdf2.derive password salt (if iterations < 1 then 1 else iterations) 32).
+
+# a new account line's record (the salt is fresh)
+make : String -> String -> String -> Int -> Int -> Result Account String .
+make username name password iterations at = case randomHex 16 of
+    Err why -> Err why
+  | Ok salt -> Ok { username = username, name = S.trim name, salt = salt, iterations = iterations,
+      hash = hashOf password salt iterations, at = at }.
+
+# ---- the file -------------------------------------------------------------------------
+
+lineOf : Account -> String .
+lineOf a = J.render (J.JObj [("op", J.JStr "user"), ("username", J.JStr a.username), ("name", J.JStr a.name),
+  ("salt", J.JStr a.salt), ("iterations", J.JNum a.iterations), ("hash", J.JStr a.hash), ("at", J.JNum a.at)]).
+
+text : String -> J.Json -> String .
+text name doc = case J.get name doc of Ok (J.JStr t) -> t | _ -> "".
+
+number : String -> J.Json -> Int .
+number name doc = case J.get name doc of Ok (J.JNum n) -> n | _ -> 0.
+
+# the accounts in the file's lines, in the order first added, the last line
+# for a name winning; lines
+# that are not account lines are skipped
+parse : String -> List Account .
+parse body = L.reverse (L.fold (fn acc line -> case J.parse line of
+    Ok doc -> if text "op" doc == "user" and validUsername (text "username" doc)
+        then
+          a = { username = text "username" doc, name = text "name" doc, salt = text "salt" doc,
+                iterations = number "iterations" doc, hash = text "hash" doc, at = number "at" doc };
+          if L.any (fn o -> o.username == a.username) acc then L.map (fn o -> if o.username == a.username then a else o) acc
+          else a :: acc
+        else acc
+  | Err _ -> acc) Nil (L.filter (fn l -> S.trim l != "") (S.split "\n" body))).
+
+# every account (none when there is no file)
+load : String -> Result (List Account) String .
+load root =
+  path = accountsPath root;
+  if not (F.exists path) then Ok Nil
+  else case F.readText path of
+    Ok body -> Ok (parse body)
+  | Err why -> Err "cannot read {path}: {why}".
+
+find : String -> List Account -> O.Option Account .
+find username accounts = L.find (fn a -> a.username == username) accounts.
+
+# append one account line; the file is made readable by its owner only
+append : String -> Account -> Result Unit String .
+append root a =
+  path = accountsPath root;
+  fresh = not (F.exists path);
+  case F.create root of
+    Err why -> Err "cannot create {root}: {why}"
+  | Ok _ -> case F.appendText path (strcat (lineOf a) "\n") of
+    Err why -> Err "cannot write {path}: {why}"
+  | Ok _ -> if fresh then (case Proc.run ["chmod", "600", path] of
+        Ok r -> if r.status == 0 then Ok Unit else Err "chmod 600 {path}: {r.err}"
+      | Err why -> Err "chmod 600 {path}: {why}") else Ok Unit.
+
+# a new account; refused when the name is taken or not valid
+add : String -> String -> String -> String -> Int -> Int -> Result Account String .
+add root username name password iterations at =
+  if not (validUsername username) then Err "a username is lower-case letters, digits, '.', '_' and '-', starting with a letter or digit"
+  else if not (validName name) then Err "a display name must not be empty or hold control characters"
+  else if password == "" then Err "the password is empty"
+  else case load root of
+    Err why -> Err why
+  | Ok accounts -> (case find username accounts of
+      O.Some _ -> Err "there is already an account called {username}"
+    | O.None -> (case make username name password iterations at of
+        Err why -> Err why
+      | Ok a -> (case append root a of Err why -> Err why | Ok _ -> Ok a))).
+
+# a new password (and salt) for an account
+passwd : String -> String -> String -> Int -> Int -> Result Account String .
+passwd root username password iterations at =
+  if password == "" then Err "the password is empty"
+  else case load root of
+    Err why -> Err why
+  | Ok accounts -> (case find username accounts of
+      O.None -> Err "there is no account called {username}"
+    | O.Some old -> (case make username old.name password iterations at of
+        Err why -> Err why
+      | Ok a -> (case append root a of Err why -> Err why | Ok _ -> Ok a))).
+
+# the account when the password is its own. A name with no account costs the
+# same hashing (at `iterations`), so the time does not say which names exist.
+verify : List Account -> String -> String -> Int -> O.Option Account .
+verify accounts username password iterations = case find username accounts of
+    O.Some a -> if Pbkdf2.same (hashOf password a.salt a.iterations) a.hash then O.Some a else O.None
+  | O.None -> _ = hashOf password "00000000000000000000000000000000" iterations; O.None.
+
+# ---- sign-ins ------------------------------------------------------------------------------
+
+# a signed-in device: the token's hash, the username, the account's salt then, when
+Device = Record { token : String, username : String, salt : String, at : Int }.
+
+inLine : Device -> String .
+inLine d = J.render (J.JObj [("op", J.JStr "in"), ("token", J.JStr d.token), ("username", J.JStr d.username),
+  ("salt", J.JStr d.salt), ("at", J.JNum d.at)]).
+
+outLine : String -> Int -> String .
+outLine token at = J.render (J.JObj [("op", J.JStr "out"), ("token", J.JStr token), ("at", J.JNum at)]).
+
+# the devices still signed in, from the journal's lines (oldest first)
+devicesOf : List String -> List Device .
+devicesOf lines = L.fold (fn acc line -> case J.parse line of
+    Ok doc ->
+      if text "op" doc == "in" then { token = text "token" doc, username = text "username" doc, salt = text "salt" doc, at = number "at" doc } :: acc
+      else if text "op" doc == "out" then L.filter (fn d -> d.token != text "token" doc) acc
+      else acc
+  | Err _ -> acc) Nil lines.
+
+tokenHash : String -> String .
+tokenHash token = D.sha256 token.
+
+# the account a token signs in, if it is known, not older than `days` days,
+# and issued under the account's current password
+resume : List Device -> List Account -> Int -> Int -> String -> O.Option Account .
+resume devices accounts days now token =
+  h = tokenHash token;
+  case L.find (fn d -> Pbkdf2.same d.token h) devices of
+    O.None -> O.None
+  | O.Some d -> if now - d.at > days * 86400 then O.None
+      else case find d.username accounts of
+        O.Some a -> if a.salt == d.salt then O.Some a else O.None
+      | O.None -> O.None.
+
+# ---- the brake ------------------------------------------------------------------------------
+
+# failures: (who, when) -- who is "user:NAME" or "tab:SID"
+Brake = Record { limit : Int, window : Int }.
+
+# the failures still inside the window
+recent : Brake -> Int -> List (String, Int) -> List (String, Int) .
+recent b now fails = L.filter (fn f -> case f of (_, t) -> t > now - b.window) fails.
+
+# seconds until `who` may try again (0: now)
+waitFor : Brake -> Int -> List (String, Int) -> String -> Int .
+waitFor b now fails who =
+  mine = L.filterMap (fn f -> case f of (w, t) -> if w == who and t > now - b.window then O.Some t else O.None) fails;
+  if L.length mine < b.limit then 0
+  else (L.fold (fn m t -> if t < m then t else m) now mine) + b.window - now.
+
+# a failed sign-in, counted against both
+fail : Brake -> Int -> String -> Int -> List (String, Int) -> List (String, Int) .
+fail b now username sid fails = ("user:{username}", now) :: ("tab:{sid}", now) :: recent b now fails.
+
+# how long a wait is, in words
+waitText : Int -> String .
+waitText s = if s < 60 then (if s == 1 then "1 second" else "{s} seconds")
+  else (if (s + 59) / 60 == 1 then "1 minute" else "{(s + 59) / 60} minutes").

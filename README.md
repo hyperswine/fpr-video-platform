@@ -74,6 +74,13 @@ The `vp` command:
 
 ```text
 vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--quiet]
+          [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--max-upload-mb=12] [--ingest-limit-s=1800]
+          [--hash-iterations=600000] [--lockout-after=5] [--lockout-s=900] [--signin-days=30]
+vp ingest [--root=data] --id=ID --title=TITLE [--uploader=NAME] [--account=USER]
+          [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--status=FILE] [--base64] [--keep-work] [--limit-s=1800] FILE
+vp user add    [--root=data] [--iterations=600000] --name=NAME USERNAME   the password is stdin's first line
+vp user passwd [--root=data] [--iterations=600000] USERNAME
+vp user list   [--root=data]
 vp put    [--root=data] [--expect=HASH] FILE...   store files, print their hashes
 vp verify [--root=data]                          re-hash every object, report damage
 vp probe  FILE                                   codecs and size of an MP4 init segment, as JSON
@@ -82,6 +89,20 @@ vp probe  FILE                                   codecs and size of an MP4 init 
 Port 0 picks a free port, and the line `vp: serving ROOT at URL` says which.
 `--quiet` drops the line per object request. std/live keeps its state (none
 that lasts) in `ROOT/live.kvlog`.
+
+Accounts and uploads: there is no sign-up. Make an account on the server,
+with the password on stdin (read without echo first):
+
+```bash
+read -rs PW && printf '%s\n' "$PW" | build/vp user add --root=data --name="Display Name" username; unset PW
+```
+
+The account signs in at `/signin` and uploads at `/upload` (up to
+`--max-upload-mb`, at most 12 because of std/live's 16 MiB message). `vp
+serve` runs each upload through `vp ingest`, one at a time, with the ffmpeg
+and ffprobe it is given (on the mini: `/opt/homebrew/bin/...`). The design,
+the threat model and the limits are in
+[docs/2026-12-10-ACCOUNTS-AND-UPLOADS.md](docs/2026-12-10-ACCOUNTS-AND-UPLOADS.md).
 
 `vp serve` lost two options with the port. `--web` named the player's
 directory, which is gone. `--idle-ms` and `--header-bytes` set how long a
@@ -102,7 +123,10 @@ until the server is restarted.
 |---|---|
 | `src/store.fpr` | the object store (section 4.3) |
 | `src/app.fpr` | the std/live application: model, update, the engine's configuration, the route handlers |
-| `src/pages.fpr` | the index and the watch page, in std/ui and std/media |
+| `src/pages.fpr` | the index, watch, sign-in and upload pages, in std/ui and std/media; the messages |
+| `src/accounts.fpr` | accounts, signed-in devices and the brake on guessing, in `ROOT/accounts.jsonl` and `ROOT/signins.jsonl` |
+| `src/pbkdf2.fpr` | HMAC-SHA256 and PBKDF2-HMAC-SHA256 |
+| `src/ingest.fpr` | `vp ingest`: ffprobe's check, the ladder, the encode, the playlists and the pointer |
 | `src/catalogue.fpr` | the videos, read from their pointers |
 | `src/serve.fpr` | the route handlers: `/o/`, `/v/`, `/health`, bodies streamed from the store |
 | `src/origin.fpr` | the handlers' routes and the cache header table of section 4.2 |
@@ -116,6 +140,7 @@ until the server is restarted.
 | `tests/*.fpr` | the FP-RISC tests |
 | `tests/lib/` | the ABR rules as a plain function (the oracle) and the cases they are compared on |
 | `tests/browser/playback.cjs` | the browser check itself (Playwright) |
+| `tests/browser/upload.cjs` | the browser check of signing in and uploading |
 
 ## Tests
 
@@ -123,7 +148,7 @@ until the server is restarted.
 fpr test tests/*.fpr
 ```
 
-That runs the eight test files, 292 checks:
+That runs the ten test files, 393 checks:
 
 - the store;
 - request heads, ranges and every response header, without a socket;
@@ -133,7 +158,12 @@ That runs the eight test files, 292 checks:
 - the state machine, as std/media judges it;
 - the ABR: the page's expression against the rules on 2018 cases, each rule,
   and a replay of six network traces through the expression;
-- the MP4 probe.
+- the MP4 probe;
+- accounts: the HMAC and PBKDF2 vectors, adding and checking accounts,
+  devices, the brake, video IDs, the ladder, reading ffprobe's answer;
+- an upload end to end: sign in over a WebSocket, send a generated clip,
+  wait for Done, find it in the catalogue (needs ffmpeg and ffprobe, and
+  builds `build/vp` if it is missing or stale).
 
 ### The browser check
 
@@ -144,6 +174,7 @@ fpr sol tools/check-browser.sol
 It needs:
 
 - the sample ingested first;
+- ffmpeg and ffprobe on PATH (for the upload check);
 - Node with Playwright on `NODE_PATH`;
 - a Chromium that plays H.264 and AAC: Playwright's own, or the one
   `CHROME_BIN` names.

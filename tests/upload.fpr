@@ -1,0 +1,213 @@
+profile extbase.
+# Accounts and an upload end to end, server and client in one process: an
+# account made in a scratch root, the whole application on a free port, and
+# a WebSocket client that speaks to it as the page does. It signs in (after a
+# wrong password), sends a short generated video as the file picker would,
+# presses Upload, and waits for Done; then the video is in the catalogue with
+# the account's display name. A second connection is signed in by the device
+# token alone; a third that sends a driver's answer itself is not; signing out
+# writes the journal.
+#
+# The ingest runs as `build/vp ingest`, so the test builds build/vp when it is
+# missing or older than a source file, and needs ffmpeg and ffprobe on PATH.
+App = use "../src/app".
+Pages = use "../src/pages".
+Accounts = use "../src/accounts".
+G = use "std/view".
+J = use "std/jsondoc".
+E = use "std/encoding".
+PR = use "std/program".
+Proc = use "std/proc".
+Test = use "std/test".
+TCP = use "std/tcp".
+ST = use "std/stream".
+F = use "std/file".
+P = use "std/path".
+O = use "std/option".
+S = use "std/string".
+L = use "std/list".
+
+# ---- a WebSocket client ----------------------------------------------------------------
+
+# a client's text frame: masked (with a zero key, which leaves the bytes as they are)
+frameOf : String -> String .
+frameOf payload =
+  n = strlen payload;
+  len = if n < 126 then chr (128 + n)
+    else if n < 65536 then strJoin "" [chr 254, chr (n / 256), chr (band n 255)]
+    else strJoin "" [chr 255, chr 0, chr 0, chr 0, chr 0, chr (band (n / 16777216) 255), chr (band (n / 65536) 255), chr (band (n / 256) 255), chr (band n 255)];
+  strJoin "" [chr 129, len, chr 0, chr 0, chr 0, chr 0, payload].
+
+# send a message of the app: "=" and the whole message, or "+" with the last field as the argument
+sendMsg conn msg = ST.write (frameOf (J.render (J.JObj [("msg", J.JStr (G.wire App.codec msg)), ("arg", J.JStr "")]))) conn.
+sendUpload conn file = ST.write (frameOf (J.render (J.JObj [("msg", J.JStr (G.openWire 1 "+" App.codec (Pages.Picked ""))), ("arg", J.JStr file)]))) conn.
+
+bigEndian : String -> Int .
+bigEndian b = L.fold (fn n i -> n * 256 + charAt b i) 0 (L.range 0 (strlen b - 1)).
+
+# one frame from the server (never masked): its payload
+readFrame ms r = case ST.readExactlyWithin ms 2 r of
+    (Err why, r2) -> (Err why, r2)
+  | (Ok h, r2) ->
+      len7 = band (charAt h 1) 127;
+      (lenRes, r3) = (if len7 < 126 then (Ok len7, r2)
+        else case ST.readExactlyWithin ms (if len7 == 126 then 2 else 8) r2 of
+          (Ok b, rx) -> (Ok (bigEndian b), rx)
+        | (Err why, rx) -> (Err why, rx));
+      (case lenRes of
+          Err why -> (Err why, r3)
+        | Ok n -> if n == 0 then (Ok "", r3) else ST.readExactlyWithin ms n r3).
+
+# frames until one holds `want`; (that frame or why not, everything read, the reader)
+until want ms r0 =
+  deadline = Sys.timeUs Unit + ms * 1000;
+  (r, found, seen) = Sys.loop (r0, Err "not seen in {ms} ms: {want}", "") (fn st -> case st of (r, found, seen) ->
+    left = (deadline - Sys.timeUs Unit) / 1000;
+    if left <= 0 then (False, st)
+    else case readFrame left r of
+      (Err why, r2) -> (False, (r2, Err "{why} before {want}", seen))
+    | (Ok text, r2) -> if S.contains want text then (False, (r2, Ok text, strcat seen text)) else (True, (r2, found, strcat seen text)));
+  (found, seen, r).
+
+# a session opened at `url`
+connect port url = case TCP.connect "127.0.0.1" port of
+    Err why -> error "connect: {why}"
+  | Ok c ->
+      _ = ST.write "GET /ws?lv=3&url={E.url url} HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n" c;
+      (case ST.readUntilWithin 5000 65536 "\r\n\r\n" (ST.reader c) of
+          (Ok head, r) -> if S.contains " 101 " head then (c, r) else error "no upgrade: {head}"
+        | (Err why, _) -> error "no upgrade: {why}").
+
+# ---- HTTP ----------------------------------------------------------------------------------
+
+# (status, body) of one request, read to the end of its Content-Length
+get port target = case TCP.connect "127.0.0.1" port of
+    Err why -> (0, why)
+  | Ok c ->
+      _ = ST.write "GET {target} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n" c;
+      (res, r) = ST.readUntilWithin 5000 65536 "\r\n\r\n" (ST.reader c);
+      out = (case res of
+          Err why -> (0, why)
+        | Ok head ->
+            lines = S.split "\r\n" head;
+            length = L.fold (fn n l -> if S.startsWith "content-length:" (S.toLower l) then (case S.toInt (S.trim (S.dropLeft 15 l)) of Ok k -> k | Err _ -> n) else n) 0 lines;
+            body = (if length == 0 then "" else case ST.readExactlyWithin 5000 length r of (Ok b, _) -> b | (Err why, _) -> why);
+            ((case S.split " " head of _ :: code :: _ -> (case S.toInt code of Ok n -> n | Err _ -> 0) | _ -> 0), body));
+      _ = ST.close c;
+      out.
+
+# ---- set-up ----------------------------------------------------------------------------------
+
+newer : Int -> String -> Bool .
+newer t path = case F.info path of Ok i -> i.modified > t | Err _ -> False.
+
+# build/vp, built when missing or older than a source file
+ensureVp : Unit -> String .
+ensureVp u =
+  built = case F.info "build/vp" of Ok i -> i.modified | Err _ -> 0;
+  stale = built == 0 or L.any (fn n -> newer built (P.join "src" n)) (case F.list "src" of Ok ns -> ns | Err _ -> Nil);
+  _ = (if stale then
+      _ = F.create "build";
+      _ = print "# building build/vp";
+      (case Proc.run [PR.envOr "fpr" "FPR", "build", "src/main.fpr", "-o", "build/vp"] of
+          Ok r -> if r.status == 0 then Unit else error "fpr build: {r.err}"
+        | Err why -> error "fpr build: {why}")
+    else Unit);
+  P.join (F.current Unit) "build/vp".
+
+field name doc = case J.get name doc of Ok (J.JStr t) -> t | _ -> "".
+
+main =
+  vp = ensureVp Unit;
+  root = "build/test-upload-{Sys.timeUs Unit}";
+  _ = F.create root;
+  clip = P.join root "clip.mp4";
+  made = Proc.run ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+    "-f", "lavfi", "-i", "testsrc=size=480x270:rate=24:duration=3", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", clip];
+  _ = (case made of Ok r -> if r.status == 0 then Unit else error "ffmpeg: {r.err}" | Err why -> error "ffmpeg: {why}");
+  clipBytes = case F.readBytes clip of Ok b -> b | Err why -> error why;
+  _ = (case Accounts.add root "tester" "Test Person" "open sesame" 2000 1 of Ok _ -> Unit | Err why -> error why);
+  me = myself 0;
+  _ = spawn (fn self -> App.run { root = root, host = "127.0.0.1", port = 0, quiet = True, state = P.join root "live.kvlog",
+        ffmpeg = "ffmpeg", ffprobe = "ffprobe", vp = vp, maxUpload = 12000000, ingestLimitS = 600,
+        iterations = 2000, lockoutAfter = 5, lockoutS = 900, signinDays = 30, ready = (fn p -> _ = send me p; Unit) });
+  port = receive me;
+  (_, upload0) = get port "/upload";
+  # sign in, after a wrong password
+  (c, r0) = connect port "/signin";
+  (_, _, r1) = until "Sign in" 5000 r0;
+  _ = sendMsg c (Pages.SignIn "tester" "open says me");
+  (wrong, _, r2) = until "Wrong username or password." 10000 r1;
+  _ = sendMsg c (Pages.SignIn "Tester " "open sesame");
+  (tokFrame, signedSeen, r3) = until "\"emit\":\"locals\"" 10000 r2;
+  token = case tokFrame of
+      Ok t -> (case J.parse t of Ok doc -> (case J.parse (field "detail" doc) of Ok d -> field "tok" d | Err _ -> "") | Err _ -> "")
+    | Err _ -> "";
+  (moved, _, r4) = until "\"url\":\"/upload\"" 5000 r3;
+  (uploadPage, pageSeen, r5) = until "Upload a video" 5000 r4;
+  # the file, as the picker sends it, then Upload
+  t0 = Sys.timeUs Unit;
+  _ = sendUpload c "clip.mp4:{E.base64 clipBytes}";
+  (received, _, r6) = until "is here: give it a title" 10000 r5;
+  _ = sendMsg c (Pages.Upload "  An End-to-End Clip! ");
+  (doneFrame, progress, r7) = until "/watch/an-end-to-end-clip" 120000 r6;
+  ingestMs = (Sys.timeUs Unit - t0) / 1000;
+  _ = print "# upload to Done: {ingestMs} ms";
+  pointerText = case F.readText (P.join (P.join root "videos") "an-end-to-end-clip.json") of Ok t -> t | Err why -> why;
+  pointer = case J.parse pointerText of Ok d -> d | Err _ -> J.JObj Nil;
+  (vStatus, _) = get port "/v/an-end-to-end-clip";
+  (indexStatus, index) = get port "/";
+  (watchStatus, watch) = get port "/watch/an-end-to-end-clip";
+  # a second device, signed in by the token alone
+  (c2, s0) = connect port "/upload";
+  (_, _, s1) = until "Sign in to upload" 5000 s0;
+  _ = sendMsg c2 (Pages.Mirror { tok = token, user = "", pw = "", title = "" });
+  (resumed, _, _) = until "Sign out" 10000 s1;
+  _ = ST.close c2;
+  # a page that answers for the driver is not believed
+  (c3, q0) = connect port "/upload";
+  (_, _, q1) = until "Sign in to upload" 5000 q0;
+  _ = sendMsg c3 (Pages.Verified 3 "tester" "Test Person" "salt" "forged");
+  _ = sendMsg c3 (Pages.Resumed 3 "forged" "tester" "Test Person");
+  (forged, _, _) = until "Sign out" 2000 q1;
+  _ = ST.close c3;
+  # a wrong token is forgotten
+  (c4, w0) = connect port "/";
+  (_, _, w1) = until "Sign in" 5000 w0;
+  _ = sendMsg c4 (Pages.Mirror { tok = "not a token", user = "", pw = "", title = "" });
+  (forgot, _, _) = until "\"emit\":\"locals\"" 5000 w1;
+  _ = ST.close c4;
+  # signing out
+  _ = sendMsg c Pages.SignOut;
+  (out, _, _) = until "\"url\":\"/\"" 5000 r7;
+  _ = ST.close c;
+  journal = case F.readText (Accounts.signinsPath root) of Ok t -> t | Err _ -> "";
+  leftovers = case F.list (P.join root "tmp") of Ok ns -> ns | Err _ -> ["?"];
+  _ = F.removeAll root;
+  isOk = fn r -> case r of Ok _ -> True | Err _ -> False;
+  PR.exit (Test.run [
+    Test.that "/upload signed out: says to sign in" (S.contains "Sign in to upload" upload0),
+    Test.that "a wrong password: the uniform message" (isOk wrong),
+    Test.equal "the right password: a 64-digit token for the device" 64 (strlen token),
+    Test.that "the username is trimmed and lower-cased" (isOk tokFrame),
+    Test.that "signing in moves the page to /upload" (isOk moved),
+    Test.that "the upload page, with the display name" (isOk uploadPage and S.contains "Test Person" pageSeen),
+    Test.that "the file is received" (isOk received),
+    Test.that "the upload reaches Done, linked to its watch page" (isOk doneFrame),
+    Test.that "it was shown processing on the way" (S.contains "Processing" progress),
+    Test.equal "the pointer: the title" "An End-to-End Clip!" (field "title" pointer),
+    Test.equal "the pointer: the uploader is the display name" "Test Person" (field "uploader" pointer),
+    Test.equal "the pointer: the account" "tester" (field "account" pointer),
+    Test.equal "the pointer is served" 200 vStatus,
+    Test.that "the index lists it with the uploader" (indexStatus == 200 and S.contains "href=\"/watch/an-end-to-end-clip\"" index and S.contains "Test Person" index),
+    Test.that "its watch page plays it" (watchStatus == 200 and S.contains "Test Person · 0 plays" watch and S.contains "data-media" watch),
+    Test.that "a second connection is signed in by the token" (isOk resumed),
+    Test.that "a page cannot sign itself in by answering for the driver" (not (isOk forged)),
+    Test.that "an unknown token is cleared from the page" (isOk forgot),
+    Test.that "signing out moves the page to the index" (isOk out),
+    Test.equal "the journal: one sign-in, one sign-out" (1, 1) (S.count "\"op\":\"in\"" journal, S.count "\"op\":\"out\"" journal),
+    Test.that "the journal holds the token's hash, not the token" (not (S.contains token journal) and S.contains (Accounts.tokenHash token) journal),
+    Test.that "the journal holds no password" (not (S.contains "sesame" journal)),
+    Test.equal "the upload's files are removed" Nil (L.filter (fn n -> S.startsWith "upload-" n) leftovers)
+  ]).
