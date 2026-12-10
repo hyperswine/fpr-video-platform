@@ -186,12 +186,18 @@ describe root id title description tags = change root id (fn doc ->
 # transcript's state ("none", "failed: WHY") recorded with no caption
 withCaption : String -> String -> String -> String -> String -> String -> Result Unit String .
 withCaption root id object lang label source = change root id (fn doc ->
-  if object == "" then Ok (setField "transcript" (J.JStr (if source == "" then "none" else source)) doc)
+  if object == "" then
+    # no transcript after all: the machine's captions go, people's stay
+    people = L.filter (fn c -> c.source != "machine") (captionsOf doc);
+    Ok (setField "transcript" (J.JStr (if source == "" then "none" else source)) (setField "captions" (captionsJson people) doc))
   else
     kept = L.filter (fn c -> not (c.source == source and c.lang == lang)) (captionsOf doc);
     all = L.append kept [{ object = object, lang = lang, label = label, source = source }];
-    Ok (setField "transcript" (J.JStr "done") (setField "captions" (J.JArr (L.map (fn c -> J.JObj [("object", J.JStr c.object),
-      ("lang", J.JStr c.lang), ("label", J.JStr c.label), ("source", J.JStr c.source)]) all)) doc))).
+    Ok (setField "transcript" (J.JStr "done") (setField "captions" (captionsJson all) doc))).
+
+captionsJson : List Caption -> J.Json .
+captionsJson cs = J.JArr (L.map (fn c -> J.JObj [("object", J.JStr c.object),
+  ("lang", J.JStr c.lang), ("label", J.JStr c.label), ("source", J.JStr c.source)]) cs).
 
 # take a video out of the catalogue: its pointer moves to ROOT/retired/ID.json
 # (an earlier retired one of the same ID is kept as ID.json.N); its objects stay

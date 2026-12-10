@@ -57,6 +57,8 @@ main =
   captioned = Catalogue.withCaption root "clip" (S.repeat 64 "a") "en" "English (auto-generated)" "machine";
   recaptioned = Catalogue.withCaption root "clip" (S.repeat 64 "b") "en" "English (auto-generated)" "machine";
   uploaderCaption = Catalogue.withCaption root "clip" (S.repeat 64 "c") "en" "English" "uploader";
+  _ = Catalogue.withCaption root "clip" (S.repeat 64 "d") "fr" "French (auto-generated)" "machine";
+  _ = Catalogue.withCaption root "clip" "" "" "" "none";
   entry = (case Catalogue.pointerText root "clip" of O.Some t -> Catalogue.entryOf "clip" t 0 "" | O.None -> Catalogue.entryOf "clip" "" 0 "");
   shown = (case Catalogue.shown entry.captions of O.Some c -> c.object | O.None -> "");
   retired = Catalogue.retire root "clip";
@@ -121,8 +123,8 @@ main =
     Test.that "describe: written" (isOk described),
     Test.equal "describe: the title, description and tags" ("New title", "Line one\nline two", ["a", "b"]) (entry.title, entry.description, entry.tags),
     Test.that "captions: written" (isOk captioned and isOk recaptioned and isOk uploaderCaption),
-    Test.equal "captions: one per source and language, the uploader's shown" (2, S.repeat 64 "c") (L.length entry.captions, shown),
-    Test.equal "captions: the transcript state" "done" entry.transcript,
+    Test.equal "captions: none drops the machine's, keeps the uploader's" (1, S.repeat 64 "c") (L.length entry.captions, shown),
+    Test.equal "captions: the transcript state" "none" entry.transcript,
     Test.that "retire: twice, both kept" (isOk retired and isOk retiredAgain and retiredFiles == 2),
     Test.equal "thumb: the poster stands in for an old pointer" "p1" (thumbOf "\{\"poster\":\"p1\"}"),
     Test.equal "thumb: its own when it has one" "t1" (thumbOf "\{\"poster\":\"p1\",\"thumb\":\"t1\"}"),
