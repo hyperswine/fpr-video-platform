@@ -100,7 +100,14 @@ saves the key as a file, which signs in on another browser. `--registration=clos
 stops sign-ups; `--signups-per-hour` and `--uploads-per-day` are the brakes,
 and `--lockout-after` refused signatures in `--lockout-s` seconds hold a tab
 or a key (twenty times that, the whole site). The server keeps public keys
-only, in `ROOT/keys.jsonl`.
+only, in `ROOT/keys.jsonl`. A sign-up, or a key file chosen on `/signin`,
+lands on the list of videos.
+
+The list (`/`) sorts by `?sort=new|top|comments|likes` and shows 12 videos a
+page (`?page=`). A signed-in viewer comments on a video and likes it;
+comments, likes and plays are kept in `ROOT/social.jsonl`. The player's CC
+button (std/media's) shows a video's captions. See
+[docs/2026-12-11-COMMENTS-LIKES-SORTING-CAPTIONS.md](docs/2026-12-11-COMMENTS-LIKES-SORTING-CAPTIONS.md).
 
 An account uploads at `/upload` (up to
 `--max-upload-mb`, at most 12 because of std/live's 16 MiB message). `vp
@@ -135,6 +142,7 @@ until the server is restarted.
 | `src/store.fpr` | the object store (section 4.3) |
 | `src/app.fpr` | the std/live application: model, update, the engine's configuration, the route handlers |
 | `src/pages.fpr` | the index, watch, search, sign-in, sign-up and upload pages, in std/ui and std/media; the messages |
+| `src/social.fpr` | comments, likes and plays in `ROOT/social.jsonl`; the list's orders and pages |
 | `src/accounts.fpr` | key accounts in `ROOT/keys.jsonl`: names, tags, challenges, proofs, the brake on refused signatures |
 | `src/ingest.fpr` | `vp ingest`: ffprobe's check, the ladder, the encode, the playlists and the pointer |
 | `src/catalogue.fpr` | the videos, read from their pointers; describe, captions, retire |
@@ -153,7 +161,7 @@ until the server is restarted.
 | `tests/*.fpr` | the FP-RISC tests |
 | `tests/lib/` | the ABR rules as a plain function (the oracle) and the cases they are compared on; an Ed25519 signer for the tests |
 | `tests/browser/playback.cjs` | the browser check itself (Playwright) |
-| `tests/browser/upload.cjs` | the browser check of signing up, signing in with a key file and uploading |
+| `tests/browser/upload.cjs` | the browser check of signing up, signing in with a key file, uploading, commenting, liking and sorting |
 
 ## Tests
 
@@ -161,7 +169,7 @@ until the server is restarted.
 fpr test tests/*.fpr
 ```
 
-That runs the eleven test files, 438 checks:
+That runs the twelve test files, 470 checks:
 
 - the store;
 - request heads, ranges and every response header, without a socket;
@@ -177,9 +185,12 @@ That runs the eleven test files, 438 checks:
 - accounts: the tests' signer against RFC 8032, names, tags and handles,
   adding, proving and removing accounts, the brake, video IDs, the ladder,
   reading ffprobe's answer;
+- comments, likes, plays and the list's orders and pages, and the caption
+  tracks;
 - an upload end to end: sign up over a WebSocket, answering challenges
   as the page's script would, send a generated clip, wait for Done, find it
-  in the catalogue; search it, edit it, retire it; sign in again by key,
+  in the catalogue; search it, edit it, comment on it, like it, sort the
+  list, retire it; sign in again by key and by key file,
   forged and refused signatures, the brake, sign out (needs ffmpeg and ffprobe, and builds `build/vp` if it is
   missing or stale).
 

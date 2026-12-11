@@ -18,7 +18,12 @@ profile extbase.
 # index (search.fpr, rebuilt with it), what each session is looking at and who
 # it is signed in as, how many sessions have played each video (in memory),
 # the refused signatures of the last `lockout-s` seconds, the sign-ups of the
-# last hour, and the jobs (uploads and transcripts).
+# last hour, the jobs (uploads and transcripts), and what viewers did:
+# comments, likes and plays (social.fpr, ROOT/social.jsonl, read at start).
+#
+# THE LIST (/) is sorted by the address's ?sort= (new, top, comments, likes)
+# and shows one page of Pages.pageSize cards (?page=); the session renders
+# only that page, so a page holds its cards and nothing more.
 #
 # ACCOUNTS ARE KEYS (accounts.fpr has the handles, the file and the brake).
 # std/signkey keeps an Ed25519 key in the browser's IndexedDB and tells the
@@ -40,7 +45,17 @@ profile extbase.
 # uploads in any 24 hours (counted in memory, so a restart forgets them). The
 # account page (/signin, signed in) saves the key file; signing out forgets the
 # browser's key. A key file chosen on /signin restores a key (std/signkey
-# checks it), and the page then signs in with it as above.
+# checks it), and the page then signs in with it as above. A sign-up, and a
+# sign-in with a key file, then move to the list of videos (a sign-up's
+# notice, save the key file, goes with it). A browser signed in by itself
+# stays on the page it opened, so /signin opened again is the account page.
+#
+# COMMENTS, LIKES AND PLAYS. A signed-in viewer comments on a video (at most
+# Social.commentsPerHour an hour) and likes it or takes the like back; a
+# comment's author and the video's uploader may delete it. The first play of
+# a session on a watch page is a play. Each is a line written to
+# ROOT/social.jsonl off the turn and applied when written (Logged).
+
 #
 # FORMS. Because the mirror runs every 300 ms, Upload and an edit are acted on
 # `dueMs` later (Due), when the fields typed just before the press have
@@ -91,6 +106,7 @@ Catalogue = use "catalogue".
 Accounts = use "accounts".
 Ingest = use "ingest".
 Search = use "search".
+Social = use "social".
 L = use "std/list".
 S = use "std/string".
 O = use "std/option".
@@ -110,11 +126,15 @@ uploadCeiling = (16777216 - 4096) / 4 * 3.
 # whether it is kept across the next move (carry) and whether a key or a
 # check is under way; the file it has sent and not yet
 # published (key 0: none); the fields its page mirrors (the sign-up name, the
-# tags, the search box); the video whose details it is editing or retiring
+# tags, the search box); the video whose details it is editing or retiring;
+# whether the page has told its key once (heard) and a sign-in should move
+# to the list (moveOn); how many comments a watch page shows, and the notice
+# of the last comment or like
 Seen = Record { page : Pages.Page, counted : Bool, state : String, seek : Int,
   user : String, name : String, key : String, challenge : String, registering : String, notice : String, carry : Bool, pending : Bool,
   staged : Int, stagedName : String, note : String,
-  fName : String, fTags : String, fETags : String, q : String, editing : String, retiring : String }.
+  fName : String, fTags : String, fETags : String, q : String, editing : String, retiring : String,
+  heard : Bool, moveOn : Bool, more : Int, talkNote : String }.
 
 # a job: its key (its files are ROOT/tmp/upload-KEY.*), its kind ("ingest" or
 # "transcribe"), whose, the title, video ID, description and tags, the state
@@ -130,10 +150,14 @@ rescanMs = 5000.
 # how long a form's message waits for the fields mirrored just before it
 dueMs = 450.
 
+# the comments a watch page shows at first, and how many more a press shows
+firstComments = 20.
+
 fresh : Seen .
-fresh = { page = Pages.Index, counted = False, state = "", seek = 0 - 1,
+fresh = { page = Pages.Index "new" 1, counted = False, state = "", seek = 0 - 1,
   user = "", name = "", key = "", challenge = "", registering = "", notice = "", carry = False, pending = False, staged = 0, stagedName = "", note = "",
-  fName = "", fTags = "", fETags = "", q = "", editing = "", retiring = "" }.
+  fName = "", fTags = "", fETags = "", q = "", editing = "", retiring = "",
+  heard = False, moveOn = False, more = firstComments, talkNote = "" }.
 
 seenOf sid m = case L.find (fn e -> case e of (s, _) -> s == sid) m.sessions of
     O.Some (_, v) -> v
@@ -141,9 +165,8 @@ seenOf sid m = case L.find (fn e -> case e of (s, _) -> s == sid) m.sessions of
 
 put sid v m = { m | sessions = (sid, v) :: L.filter (fn e -> case e of (s, _) -> s != sid) m.sessions }.
 
-playsOf id m = case L.find (fn e -> case e of (k, _) -> k == id) m.plays of O.Some (_, n) -> n | O.None -> 0.
-
-countPlay id m = { m | plays = (id, playsOf id m + 1) :: L.filter (fn e -> case e of (k, _) -> k != id) m.plays }.
+# a line for ROOT/social.jsonl, written off the turn and applied once written
+logLine cfg sid line = Live.Run (fn u -> Pages.Logged sid line (case Social.append cfg.root line of Ok _ -> "" | Err why -> why)).
 
 # the catalogue and its search index, from what was read on disk
 withVideos raw m =
@@ -154,16 +177,17 @@ withVideos raw m =
 
 # a transition the session heard: the first Playing on a watch page is a play;
 # a seek waiting for the player to begin is sent once it has
-heard sid id state m =
+heard cfg sid id state m =
   v = seenOf sid m;
   case v.page of
     Pages.Watch here -> if here != id then (m, Nil)
       else
-        m2 = (if state == "Playing" and not v.counted then countPlay id m else m);
+        play = state == "Playing" and not v.counted;
+        counted = (if play then [logLine cfg 0 (Social.playLine id)] else Nil);
         v2 = { v | state = state, counted = v.counted or state == "Playing" };
         begun = state == "Buffering" or state == "Playing" or state == "Paused";
-        if v.seek >= 0 and begun then (put sid { v2 | seek = 0 - 1 } m2, [Live.Emit sid "media" (Media.order id (Media.SeekTo v.seek))])
-        else (put sid v2 m2, Nil)
+        if v.seek >= 0 and begun then (put sid { v2 | seek = 0 - 1 } m, Live.Emit sid "media" (Media.order id (Media.SeekTo v.seek)) :: counted)
+        else (put sid v2 m, counted)
   | _ -> (m, Nil).
 
 # a transcript line pressed: seek there, or play first and seek once it begins
@@ -193,7 +217,7 @@ arrive sid url m =
   page = Pages.pageAt url;
   v2 = { v | page = page, counted = False, state = "", seek = (case page of Pages.Watch _ -> Pages.startOf url | _ -> 0 - 1),
     editing = "", retiring = "", notice = (if v.pending or v.carry then v.notice else ""), carry = False,
-    note = (case page of Pages.UploadPage -> v.note | _ -> v.note) };
+    moveOn = False, more = firstComments, talkNote = "" };
   case page of
     Pages.Search q -> (put sid { v2 | q = q } m, [Live.setClient sid (Pages.searchBox q)])
   | _ -> (put sid v2 m, Nil).
@@ -209,13 +233,15 @@ brakeOf cfg = { limit = cfg.lockoutAfter, window = cfg.lockoutS }.
 # any change. A key the session is not signed in with gets a challenge; no key
 # (forgotten, or another browser's data) signs the session out
 found cfg sid pub0 m =
-  v = seenOf sid m;
+  v0 = seenOf sid m;
   pub = if Keys.validPublic pub0 then pub0 else "";
+  # a key told after the first (a key file chosen) moves to the list once signed in
+  v = { v0 | heard = True, moveOn = v0.heard and pub != "" and pub != v0.key };
   if pub == "" then
     (put sid { v | key = "", challenge = "", user = "", name = "", staged = 0, stagedName = "", editing = "", retiring = "",
        pending = v.registering != "" and v.pending } m,
      (if v.staged > 0 then [cleanUp cfg.root v.staged] else Nil))
-  else if v.user != "" and pub == v.key then (m, Nil)
+  else if v.user != "" and pub == v.key then (put sid v m, Nil)
   else challenge cfg sid { v | key = pub, user = "", name = "" } m.
 
 # a challenge for the session's key, unless one is out or the brake holds
@@ -249,12 +275,13 @@ proved cfg sid pub handle name why m =
   now = Clock.now Unit;
   if pub != v.key then (put sid v m, Nil)
   else if why == "" or why == "new" then
-    signed2 = { v | user = handle, name = handle, registering = "", carry = why == "new",
-      notice = (if why == "new" then "Your account is made. Save your key file: it is the only way back into the account if this browser's data is lost." else "") };
+    move = (case v.page of Pages.RegisterPage -> True | Pages.SignInPage -> v.moveOn | _ -> False);
+    signed2 = { v | user = handle, name = handle, registering = "", carry = move, moveOn = False,
+      notice = (if why == "new" then "Welcome, {handle}. Save your key file now: it is the only way back into the account if this browser's data is lost." else "") };
     m2 = (if why == "new" then { m | signups = now :: recentSignups now m } else m);
     (put sid signed2 m2, L.concat [
-      # a sign-up moves to the account page; signing in stays where it is
-      (case v.page of Pages.RegisterPage -> [Live.Visit sid "/signin"] | _ -> Nil),
+      # a sign-up, or a key file chosen, moves to the list; a browser signed in by itself stays where it is
+      (if move then [Live.Visit sid "/"] else Nil),
       (if why == "new" then [Live.Run (fn u -> _ = Sys.stderr "vp: {handle} signed up\n"; Pages.Noted "")] else Nil)])
   else if why == "bad" then
     (put sid { v | registering = "", notice = "The browser's signature was refused." } { m | fails = Accounts.fail (brakeOf cfg) now sid pub m.fails }, Nil)
@@ -490,6 +517,49 @@ changed cfg sid id why m =
   else if id == "" then (put sid { v | retiring = "", notice = "" } m, [rescan cfg, Live.Visit sid "/"])
   else (put sid { v | editing = "", notice = "Saved." } m, [rescan cfg]).
 
+# ---- comments, likes, captions ------------------------------------------------------------
+
+talkNote sid words m = (put sid { (seenOf sid m) | talkNote = words } m, Nil).
+
+comment cfg sid id text0 m =
+  v = seenOf sid m;
+  text = S.trim text0;
+  now = Clock.now Unit;
+  problem = Social.commentProblem text;
+  if v.user == "" then talkNote sid "Sign in to comment." m
+  else if Catalogue.find id m.videos == O.None then (m, Nil)
+  else if problem != "" then talkNote sid problem m
+  else if Social.recentBy v.user now m.social.comments >= Social.commentsPerHour then
+    talkNote sid "You have made {Social.commentsPerHour} comments in the last hour: try again later." m
+  else (put sid { v | talkNote = "" } { m | nextKey = m.nextKey + 1 }, [logLine cfg sid (Social.commentLine m.nextKey id v.user text now)]).
+
+# a comment taken away, by its author or the video's uploader
+uncomment cfg sid id key m =
+  v = seenOf sid m;
+  owner = (case Catalogue.find id m.videos of O.Some e -> e.account | O.None -> "");
+  case L.find (fn c -> c.key == key and c.video == id) m.social.comments of
+    O.None -> (m, Nil)
+  | O.Some c -> if v.user != "" and (v.user == c.account or v.user == owner) then (m, [logLine cfg sid (Social.uncommentLine key (Clock.now Unit))])
+      else (m, Nil).
+
+like cfg sid id m =
+  v = seenOf sid m;
+  if v.user == "" then talkNote sid "Sign in to like videos." m
+  else if Catalogue.find id m.videos == O.None then (m, Nil)
+  else (put sid { v | talkNote = "" } m, [logLine cfg sid (Social.likeLine (not (Social.liked id v.user m.social.likes)) id v.user)]).
+
+moreComments sid m =
+  v = seenOf sid m;
+  (put sid { v | more = v.more + 50 } m, Nil).
+
+# a line written (or why not): applied, and a comment's box emptied
+logged sid line why m =
+  if why != "" then (if sid == 0 then (m, [Live.Run (fn u -> _ = Sys.stderr "vp: {why}\n"; Pages.Noted "")])
+    else talkNote sid "Not saved: {why}" m)
+  else
+    m2 = { m | social = Social.stepLine m.social line };
+    if sid != 0 and S.startsWith "\{\"op\":\"comment\"" line then (m2, [Live.setClient sid (Pages.commentBox "")]) else (m2, Nil).
+
 # ---- update -----------------------------------------------------------------------------------
 
 update cfg ev m = case ev of
@@ -504,7 +574,7 @@ update cfg ev m = case ev of
 # a session's message, or (sid 0) the answer of work the driver did
 message cfg sid msg m = case msg of
     Pages.Arrive url -> arrive sid url m
-  | Pages.Saw id state -> heard sid id state m
+  | Pages.Saw id state -> heard cfg sid id state m
   | Pages.Mirror c -> mirror sid c m
   | Pages.Register name -> register cfg sid name m
   | Pages.KeyFound pub -> found cfg sid pub m
@@ -522,10 +592,14 @@ message cfg sid msg m = case msg of
   | Pages.Retire id -> retire cfg sid id m
   | Pages.ConfirmRetire id -> confirmRetire cfg sid id m
   | Pages.CancelRetire -> (put sid { (seenOf sid m) | retiring = "" } m, Nil)
+  | Pages.Comment id text -> comment cfg sid id text m
+  | Pages.Uncomment id key -> uncomment cfg sid id key m
+  | Pages.MoreComments -> moreComments sid m
+  | Pages.Like id -> like cfg sid id m
   | _ -> if sid != 0 then (m, Nil) else driver cfg msg m.
 
 driver cfg msg m = case msg of
-    Pages.Rescan -> (m, [rescan cfg])
+    Pages.Rescan -> ({ m | now = Clock.now Unit }, [rescan cfg])
   | Pages.Scanned raw -> startNext cfg (withVideos raw m)
   | Pages.UploadDue s title desc -> upload cfg s title desc m
   | Pages.EditDue s id title desc -> saveEdit cfg s id title desc m
@@ -535,6 +609,7 @@ driver cfg msg m = case msg of
   | Pages.Poll -> poll cfg m
   | Pages.Polled key status -> polled cfg key status m
   | Pages.Changed s id why -> changed cfg s id why m
+  | Pages.Logged s line why -> logged s line why m
   | Pages.Noted why -> (m, (if why == "" then Nil else [Live.Run (fn u -> _ = Sys.stderr "vp: {why}\n"; Pages.Noted "")]))
   | _ -> (m, Nil).
 
@@ -552,9 +627,18 @@ othersOf id m = L.take 8 (Pages.newest (L.filter (fn v -> v.id != id) m.videos))
 project cfg sid m =
   v = seenOf sid m;
   watching = (case v.page of Pages.Watch id -> id | _ -> "");
+  (listed, total) = (case v.page of
+      Pages.Index order page -> sorted = Social.sorted order m.social m.videos; (Social.pageOf Pages.pageSize page sorted, L.length sorted)
+    | _ -> (Nil, 0));
   { page = v.page, videos = m.videos, who = v.name, user = v.user, notice = v.notice,
     note = v.note, jobs = (if v.user == "" then Nil else jobsOf v.user m), maxMb = cfg.maxUpload / 1000000,
-    plays = m.plays, editing = v.editing, retiring = v.retiring, seek = v.seek,
+    plays = m.social.plays, editing = v.editing, retiring = v.retiring, seek = v.seek,
+    listed = listed, total = total,
+    social = (case v.page of Pages.Index _ _ -> m.social | _ -> Social.empty),
+    talk = (if watching == "" then { liked = False, likes = 0, comments = Nil, more = v.more, now = m.now, note = "" }
+      else { liked = v.user != "" and Social.liked watching v.user m.social.likes,
+        likes = Social.likeCount watching m.social.likes, comments = Social.commentsOn watching m.social.comments,
+        more = v.more, now = m.now, note = v.talkNote }),
     others = (if watching == "" then Nil else othersOf watching m),
     pendingTranscript = watching != "" and L.any (fn j -> j.kind == "transcribe" and j.id == watching and (j.state == "queued" or j.state == "processing")) m.jobs,
     found = (case v.page of
@@ -563,7 +647,7 @@ project cfg sid m =
     q = v.q, registration = cfg.registration }.
 
 titleOf p = case p.page of
-    Pages.Index -> "Videos"
+    Pages.Index _ _ -> "Videos"
   | Pages.Watch id -> (case Catalogue.find id p.videos of O.Some v -> v.title | O.None -> "Not found")
   | Pages.Search _ -> (if S.trim p.q == "" then "Search" else "{S.trim p.q} - Search")
   | Pages.SignInPage -> "Sign in"
@@ -572,9 +656,9 @@ titleOf p = case p.page of
   | Pages.Missing _ -> "Not found".
 
 tree engine most p = case p.page of
-    Pages.Index -> Pages.index p.who p.videos p.plays
+    Pages.Index order page -> Pages.index p.who p.notice p.listed p.total order page p.social
   | Pages.Watch id -> (case Catalogue.find id p.videos of
-        O.Some v -> Pages.watch p.who p.user engine most v (Pages.playsIn p.plays id) (p.editing == id) (p.retiring == id) p.seek p.notice p.others p.plays p.pendingTranscript
+        O.Some v -> Pages.watch p.who p.user engine most v (Pages.playsIn p.plays id) (p.editing == id) (p.retiring == id) p.seek p.notice p.others p.plays p.pendingTranscript p.talk
       | O.None -> Pages.missing p.who "There is no video called \"{id}\". It may have been retired.")
   | Pages.Search _ -> Pages.search p.who p.q p.found p.plays
   | Pages.SignInPage -> Pages.signin p.who p.notice p.registration
@@ -618,7 +702,10 @@ run s =
   case madeTmp of
     Err why -> Sys.stderr "vp serve: {P.join s.root "tmp"}: {why}\n"
   | Ok _ ->
-      init0 = withVideos raw { videos = Nil, docs = Nil, sessions = Nil, plays = Nil,
+      social = (case Social.load s.root of
+          Ok soc -> soc
+        | Err why -> _ = Sys.stderr "vp serve: {why}: starting with no comments, likes or plays\n"; Social.empty);
+      init0 = withVideos raw { videos = Nil, docs = Nil, sessions = Nil, social = social, now = Clock.now Unit,
                    fails = Nil, signups = Nil, jobs = Nil, nextKey = Clock.now Unit * 1000 };
       _ = Live.serveRouted
         { Live.routedDefaults | address = s.host, port = s.port, store = s.state, title = "Videos", journal = False,

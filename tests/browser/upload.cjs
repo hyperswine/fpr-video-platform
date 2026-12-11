@@ -1,7 +1,8 @@
 // tests/browser/upload.cjs -- accounts and uploads in a real browser: sign up
 // with a name (the browser makes the key), stay signed in across a reload,
-// save the key file, upload a video and watch it, sign out, sign in again
-// elsewhere with the key file, and the refusals. tools/check-browser.sol runs
+// save the key file, upload a video and watch it, comment and like it, sort
+// the list, sign out, sign in again elsewhere with the key file, and the
+// refusals. tools/check-browser.sol runs
 // it against a fresh origin; by hand:
 //
 //   VP_NAME=checker VP_VIDEO_FILE=clip.mp4 VP_MAX_MB=1 VP_LOCKOUT=3 \
@@ -11,16 +12,20 @@
 // on localhost or https (WebCrypto needs a secure context). It checks:
 //   - /upload without an account says to sign in;
 //   - a name that breaks the rules is refused;
-//   - signing up moves the page to the account page in the same document, with
-//     NAME#TAG in the header, and a reload signs in by itself (the key in IndexedDB);
-//   - Save the key file downloads it, naming the handle and the public key;
+//   - signing up moves the page to the list of videos in the same document, with
+//     NAME#TAG in the header and a notice to save the key file, and a reload
+//     signs in by itself (the key in IndexedDB);
+//   - Save the key file (on the list, under the notice) downloads it, naming the
+//     handle and the public key;
 //   - a file over the cap is refused, naming the cap;
 //   - a file that is not a video fails with ffprobe's reason;
 //   - the video: chosen, given a title, Publish; the page shows it queued or
 //     working, then done with a Watch it link to /watch/ID; the watch page and the
 //     index show it under the handle;
+//   - a comment posted shows under the video and the box empties; Like counts
+//     one; the list sorted by likes marks the order and shows the counts;
 //   - Sign out forgets the key, and a reload stays signed out;
-//   - another browser signs in with the key file;
+//   - another browser signs in with the key file and moves to the list;
 //   - a browser whose signatures are forged is refused VP_LOCKOUT times, then
 //     gets no challenge for a while.
 
@@ -71,13 +76,13 @@ async function main() {
     let t0 = Date.now();
     await nameInput.fill(NAME);
     await page.click('button:has-text("Make the account")');
-    await page.waitForFunction(() => location.pathname === '/signin', null, { timeout: 20000 })
-      .catch(async () => { throw new Error(`signing up did not reach /signin; at ${page.url()} the page says:\n${await text(page)}`); });
-    await waitText(page, /Your account is made/);
-    step('sign up to the account page', Date.now() - t0);
+    await page.waitForFunction(() => location.pathname === '/', null, { timeout: 20000 })
+      .catch(async () => { throw new Error(`signing up did not reach the list; at ${page.url()} the page says:\n${await text(page)}`); });
+    await waitText(page, /Save your key file now/);
+    step('sign up to the list', Date.now() - t0);
     const handle = (await text(page)).match(new RegExp(`${NAME}#[a-z2-7]{6}`))[0];
     assert.equal(await page.evaluate(() => window.__sameDocument), true, 'signing up kept the document');
-    pass(`signed up as ${handle} (${results.steps[0].ms} ms), moved to the account page in the same document`);
+    pass(`signed up as ${handle} (${results.steps[0].ms} ms), moved to the list in the same document, told to save the key file`);
 
     const [download] = await Promise.all([page.waitForEvent('download'), page.click('button:has-text("Save the key file")')]);
     await download.saveAs(keyFile);
@@ -141,10 +146,25 @@ async function main() {
     await page.waitForSelector('video[data-media]', { timeout: 10000 });
     pass(`the watch page has the video, the title and "${handle} · 0 plays"`);
 
+    // a comment and a like
+    const box = page.locator('textarea[aria-label="Comment"]');
+    await box.fill('A comment from the browser check.');
+    await page.click('button:has-text("Comment")');
+    await waitText(page, new RegExp(`${handle}\\s+just now\\s+Delete\\s+A comment from the browser check\\.`));
+    await page.waitForFunction(() => document.querySelector('textarea[aria-label="Comment"]').value === '', null, { timeout: 5000 });
+    await page.click('button:has-text("♥ 0 likes")');
+    await waitText(page, /♥ 1 like/);
+    pass('a comment posted shows under the video, the box empties, and Like counts one');
+
     // the catalogue's rescan puts it on the index
     await page.goto(`${base}/`);
     await page.waitForSelector(`a[href="${href}"]`, { timeout: 15000 });
     assert.ok((await text(page)).includes(handle), 'the index names the uploader');
+    await page.click('a[href="/?sort=likes"]');
+    await page.waitForFunction(() => location.search === '?sort=likes', null, { timeout: 5000 });
+    await page.waitForSelector('a[href="/?sort=likes"] [aria-current="true"]', { timeout: 5000 });
+    await waitText(page, /1 like · 1 comment/);
+    pass('the list sorted by likes marks the order and shows the counts');
     const pointer = await (await fetch(`${base}/v/${href.slice(7)}`)).json();
     assert.equal(pointer.uploader, handle);
     assert.equal(pointer.account, handle);
@@ -170,10 +190,12 @@ async function main() {
       await waitText(page, /choose its key file/);
       t0 = Date.now();
       await page.setInputFiles('input[data-signkey-import]', keyFile);
-      await waitText(page, new RegExp(`You are signed in as ${handle}`), 20000);
+      await page.waitForFunction(() => location.pathname === '/', null, { timeout: 20000 })
+        .catch(async () => { throw new Error(`the key file did not reach the list; at ${page.url()} the page says:\n${await text(page)}`); });
+      await waitText(page, new RegExp(handle));
       step('key file to signed in', Date.now() - t0);
       assert.deepEqual(errors, [], 'no page errors');
-      pass(`another browser signs in as ${handle} with the key file (${results.steps[4].ms} ms)`);
+      pass(`another browser signs in as ${handle} with the key file and moves to the list (${results.steps[4].ms} ms)`);
       await context.close();
     }
 

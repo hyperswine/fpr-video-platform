@@ -7,8 +7,11 @@ profile extbase.
 # video as the file picker would, gives it a description and tags, presses
 # Upload, and waits for Done; then the video is in the catalogue under the
 # handle, and search finds it by a word of its description and by a tag. Its
-# uploader edits the details and retires it. A second connection with the
-# key is signed in by its signature; refused signatures meet the brake; a page
+# uploader edits the details, comments on it (after an empty comment),
+# deletes a comment, likes it and takes the like back, and the list sorts and
+# pages; later it retires the video. A second connection with the key is
+# signed in by its signature, and one that chooses a key file on /signin
+# moves to the list; refused signatures meet the brake; a page
 # that answers for the driver, or signs unasked, is not believed; a key with
 # no account is told so; another person takes the same name with another tag;
 # signing out forgets the page's key.
@@ -124,7 +127,7 @@ ensureVp u =
 field name doc = case J.get name doc of Ok (J.JStr t) -> t | _ -> "".
 
 # what a page mirrors: the sign-up name, the tags, the search box
-form name tags q = { name = name, title = "", desc = "", tags = tags, q = q, etitle = "", edesc = "", etags = tags }.
+form name tags q = { name = name, title = "", desc = "", tags = tags, q = q, etitle = "", edesc = "", etags = tags, comment = "" }.
 
 # std/signkey's answers, as its page script sends them: the open wire and the page's values
 sendOpen conn wire args = ST.write (frameOf (J.render (J.JObj [("msg", J.JStr wire), ("arg", J.JStr (J.render (J.JArr (L.map J.JStr args))))]))) conn.
@@ -178,8 +181,8 @@ main =
   (createFrame, _, r2) = until "\"emit\":\"signkey\"" 5000 r1a;
   _ = sendFound c pubT;
   (signOp, challengeText, r3) = answer c seedT r2;
-  (moved, _, r4) = until "\"url\":\"/signin\"" 15000 r3;
-  (accountPage, accountSeen, r5) = until "Your account is made" 5000 r4;
+  (moved, _, r4) = until "\"url\":\"/\"" 15000 r3;
+  (accountPage, accountSeen, r5) = until "Save your key file now" 5000 r4;
   _ = sendMsg c (Pages.SaveKey);
   (saveFrame, _, r5a) = until "\"emit\":\"signkey\"" 5000 r5;
   _ = sendMsg c (Pages.Arrive "/upload");
@@ -211,6 +214,31 @@ main =
   _ = sendMsg c (Pages.SaveEdit "an-end-to-end-clip" "A Renamed Clip" "Now about hot-air balloons.");
   (saved, _, r7c) = until "Saved." 10000 r7b;
   edited = case F.readText (P.join (P.join root "videos") "an-end-to-end-clip.json") of Ok t -> (case J.parse t of Ok d -> d | Err _ -> J.JObj Nil) | Err _ -> J.JObj Nil;
+  # comments: an empty one is refused, two are made, one deleted
+  _ = sendMsg c (Pages.Comment "an-end-to-end-clip" "   ");
+  (emptyComment, _, k1) = until "Write something first." 5000 r7c;
+  _ = sendMsg c (Pages.Comment "an-end-to-end-clip" "First! A fine test pattern.");
+  (commented, _, k2) = until "A fine test pattern." 5000 k1;
+  _ = sendMsg c (Pages.Comment "an-end-to-end-clip" "Second thoughts.");
+  (_, _, k3) = until "Second thoughts." 5000 k2;
+  socialText = case F.readText (P.join root "social.jsonl") of Ok t -> t | Err _ -> "";
+  secondKey = L.fold (fn k line -> case J.parse line of
+      Ok d -> if field "text" d == "Second thoughts." then (case J.get "key" d of Ok (J.JNum n) -> n | _ -> k) else k
+    | Err _ -> k) 0 (S.split "\n" socialText);
+  _ = sendMsg c (Pages.Uncomment "an-end-to-end-clip" secondKey);
+  k4 = k3;
+  # likes: one, then taken back, then again
+  _ = sendMsg c (Pages.Like "an-end-to-end-clip");
+  (liked, _, k5) = until "♥ 1 like" 5000 k4;
+  _ = sendMsg c (Pages.Like "an-end-to-end-clip");
+  (unliked, _, k6) = until "♥ 0 likes" 5000 k5;
+  _ = sendMsg c (Pages.Like "an-end-to-end-clip");
+  (_, _, r7d) = until "♥ 1 like" 5000 k6;
+  (_, watchTalk) = get port "/watch/an-end-to-end-clip";
+  (_, byLikes) = get port "/?sort=likes";
+  (_, page2) = get port "/?sort=comments&page=2";
+  (_, oddSort) = get port "/?sort=nonsense";
+  socialAfter = case F.readText (P.join root "social.jsonl") of Ok t -> t | Err _ -> "";
   # a second browser with the same key: signed in by its signature alone
   (c2, s0) = connect port "/upload";
   (_, _, s1) = until "Sign in to upload" 5000 s0;
@@ -218,6 +246,21 @@ main =
   (_, _, s2) = answer c2 seedT s1;
   (resumed, _, _) = until "Your key" 10000 s2;
   _ = ST.close c2;
+  # a key file chosen on /signin: the page tells no key, then the file's; signed in, it moves to the list
+  (c6, f0) = connect port "/signin";
+  (_, _, f1) = until "Key file" 5000 f0;
+  _ = sendFound c6 "";
+  _ = sendFound c6 pubT;
+  (_, _, f2) = answer c6 seedT f1;
+  (fileMoved, _, _) = until "\"url\":\"/\"" 10000 f2;
+  _ = ST.close c6;
+  # a browser that holds its key and opens /signin stays there: the account page
+  (c8, h0) = connect port "/signin";
+  (_, _, h1) = until "Key file" 5000 h0;
+  _ = sendFound c8 pubT;
+  (_, _, h2) = answer c8 seedT h1;
+  (stayed, staySeen, _) = until "You are signed in as" 10000 h2;
+  _ = ST.close c8;
   # refused signatures, then the brake (2 here)
   (c7, b0) = connect port "/signin";
   (_, _, b1) = until "Sign in" 5000 b0;
@@ -262,6 +305,7 @@ main =
   (_, _, r8a) = until "Retire this video?" 5000 r7c;
   _ = sendMsg c (Pages.ConfirmRetire "an-end-to-end-clip");
   (retired, _, r8) = until "\"url\":\"/\"" 10000 r8a;
+  _ = r7d;
   retiredGone = not (F.exists (P.join (P.join root "videos") "an-end-to-end-clip.json")) and F.exists (P.join (P.join root "retired") "an-end-to-end-clip.json");
   # signing out: the page is told to forget its key, then tells it has none
   _ = sendMsg c Pages.SignOut;
@@ -278,7 +322,7 @@ main =
     Test.equal "sign-up: the page is told to make a key" ("create", "") (orderOf createFrame),
     Test.equal "sign-up: then to sign a challenge" "sign" signOp,
     Test.that "sign-up: the challenge names its purpose and 64 hex digits" (S.startsWith "video-platform/signin\n" challengeText and strlen challengeText == 22 + 64),
-    Test.that "sign-up: the account is made and the page moved to the account page" (isOk moved and isOk accountPage),
+    Test.that "sign-up: the account is made and the page moved to the list, saying to save the key file" (isOk moved and isOk accountPage),
     Test.that "sign-up: the name is trimmed and lower-cased, the tag the key's" (S.contains "tester#eh7ddx" accountSeen),
     Test.equal "the key file is offered under the handle" ("save", "") (orderOf saveFrame),
     Test.that "the upload page, with the handle" (isOk uploadPage and S.contains "tester#eh7ddx" pageSeen),
@@ -295,6 +339,17 @@ main =
     Test.that "editing: saved" (isOk saved),
     Test.equal "editing: the new title, description and tags" ("A Renamed Clip", "Now about hot-air balloons.", "[\"renamed\"]")
       (field "title" edited, field "description" edited, (case J.get "tags" edited of Ok t -> J.render t | Err _ -> "")),
+    Test.that "comments: an empty one is refused" (isOk emptyComment),
+    Test.that "comments: one is shown once made" (isOk commented),
+    Test.that "comments: written to social.jsonl under the handle" (S.contains "\"op\":\"comment\"" socialText and S.contains "tester#eh7ddx" socialText),
+    Test.that "comments: the author deletes one" (secondKey > 0 and S.contains "\"op\":\"uncomment\"" socialAfter),
+    Test.that "comments: the watch page shows what is left" (S.contains "First! A fine test pattern." watchTalk and not (S.contains "Second thoughts." watchTalk)),
+    Test.that "likes: liked, taken back, liked again" (isOk liked and isOk unliked and S.contains "♥ 1 like" watchTalk),
+    Test.that "the list sorts by likes, the order chosen marked" (S.contains "href=\"/watch/an-end-to-end-clip\"" byLikes and S.contains "aria-current" byLikes and S.contains "1 like · 1 comment" byLikes),
+    Test.that "the list: a page past the end says so" (S.contains "No videos on this page." page2),
+    Test.that "the list: an order it does not know is the newest" (S.contains "href=\"/watch/an-end-to-end-clip\"" oddSort),
+    Test.that "a key file chosen on /signin: signed in, the page moves to the list" (isOk fileMoved),
+    Test.that "a browser signed in by itself on /signin stays there" (isOk stayed and S.contains "tester#eh7ddx" staySeen),
     Test.that "retiring: the page moves to the index" (isOk retired),
     Test.that "retiring: the pointer moves to retired/" retiredGone,
     Test.equal "the pointer: the title" "An End-to-End Clip!" (field "title" pointer),

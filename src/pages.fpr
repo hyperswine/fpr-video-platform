@@ -7,11 +7,14 @@ profile extbase.
 # the search box, and on the right Upload and the signed-in account's
 # handle (a link to its page), or Sign in and Sign up. The pages:
 #
-#   /                 the latest videos, as a grid of cards
-#   /watch/ID         the video, its title, uploader and plays, its tags and
-#                     description, its transcript (each line seeks there), and
-#                     more videos beside it; its uploader can edit the details
-#                     or retire it. ?t=SECONDS starts it there.
+#   /?sort=ORDER&page=N   the videos as a grid of cards, a page of `pageSize`
+#                     at a time, newest first or by plays, comments or likes
+#                     (social.fpr's orders)
+#   /watch/ID         the video (std/media's CC button shows its captions), its
+#                     title, uploader, plays and likes, its tags and
+#                     description, its transcript (each line seeks there), its
+#                     comments, and more videos beside it; its uploader can
+#                     edit the details or retire it. ?t=SECONDS starts it there.
 #   /search?q=WORDS   the videos a search finds (search.fpr), with where each
 #                     matched: a line of its description, or lines of its
 #                     transcript that open the video at that moment
@@ -25,6 +28,7 @@ profile extbase.
 # functions that take catalogue entries or search results go without.)
 
 Catalogue = use "catalogue".
+Social = use "social".
 Media = use "std/media".
 UI = use "std/ui".
 G = use "std/view".
@@ -36,7 +40,7 @@ O = use "std/option".
 Ord = use "std/order".
 
 # where a session's page is
-Page = Type (Index | Watch String | Search String | SignInPage | RegisterPage | UploadPage | Missing String).
+Page = Type (Index String Int | Watch String | Search String | SignInPage | RegisterPage | UploadPage | Missing String).
 
 # the path and query of an address
 pathOf : String -> String .
@@ -55,7 +59,7 @@ pageAt : String -> Page .
 pageAt url =
   path = pathOf url;
   rest = S.dropLeft 7 path;
-  if path == "/" then Index
+  if path == "/" then Index (Social.orderOf (param "sort" url)) (case S.toInt (param "page" url) of Ok n -> (if n >= 1 then n else 1) | Err _ -> 1)
   else if path == "/signin" then SignInPage
   else if path == "/register" then RegisterPage
   else if path == "/upload" then UploadPage
@@ -75,6 +79,13 @@ startOf url =
     | _ -> 0 - 1)
   | _ -> 0 - 1.
 
+# the list of videos in an order, at a page
+listUrl : String -> Int -> String .
+listUrl order page = if order == "new" and page == 1 then "/" else if page == 1 then "/?sort={order}" else "/?sort={order}&page={page}".
+
+# the cards a page of the list holds
+pageSize = 12.
+
 searchUrl : String -> String .
 searchUrl q = "/search?q={E.url q}".
 
@@ -87,9 +98,9 @@ Client = Record { player : Media.Player }.
 # Mirrored to the server (Live.SyncClientState). The account's key is not
 # here: std/signkey keeps it in the browser's IndexedDB.
 Acct = Record { name : String, title : String, desc : String, tags : String, q : String,
-  etitle : String, edesc : String, etags : String }.
+  etitle : String, edesc : String, etags : String, comment : String }.
 acct : Acct .
-acct = { name = "", title = "", desc = "", tags = "", q = "", etitle = "", edesc = "", etags = "" }.
+acct = { name = "", title = "", desc = "", tags = "", q = "", etitle = "", edesc = "", etags = "", comment = "" }.
 
 # THE APPLICATION'S MESSAGES (app.fpr's update reads them). They are declared
 # here, beside Acct, because a message field cannot be typed with another
@@ -108,6 +119,8 @@ acct = { name = "", title = "", desc = "", tags = "", q = "", etitle = "", edesc
 #   Jump id ms                a transcript line: play the video from there
 #   Edit id, SaveEdit id title description, CancelEdit    the uploader's edit
 #   Retire id, ConfirmRetire id, CancelRetire              the uploader's retiring
+#   Comment id text, Uncomment id key, MoreComments         a video's comments
+#   Like id                   like the video, or take the like back
 # and what only the driver sends (sid 0; a page that sends one is ignored):
 #   Rescan, Scanned raw                  the catalogue read again
 #   Proved sid pub handle name why       a challenge's answer checked (accounts.fpr's prove;
@@ -118,16 +131,18 @@ acct = { name = "", title = "", desc = "", tags = "", q = "", etitle = "", edesc
 #   Poll, Polled key status              a job's status file read
 #   Changed sid id why                   an edit or a retiring written ("" why: done)
 #   Noted why                            a failure to log ("" when none)
+#   Logged sid line why                  a line written to social.jsonl ("" why: written)
 Msg = Type (Arrive String | Saw String String | Rescan | Scanned (List (String, String, Int, String))
   | Mirror Acct | Register String | SaveKey | SignOut
   | KeyFound String | KeySigned String String | KeyFailed String | Find String
   | Picked String | Upload String String | Jump String Int
   | Edit String | SaveEdit String String String | CancelEdit
   | Retire String | ConfirmRetire String | CancelRetire
+  | Comment String String | Uncomment String Int | MoreComments | Like String
   | Proved Int String String String String | UploadDue Int String String
   | EditDue Int String String String
   | Stored Int Int String Int String | Launched Int String | Poll | Polled Int String
-  | Changed Int String String | Noted String).
+  | Changed Int String String | Noted String | Logged Int String String).
 
 codec = @Msg.
 
@@ -138,7 +153,9 @@ keys = Keys.engine "vp-key" codec KeyFound KeySigned KeyFailed.
 object : String -> String .
 object h = "/o/{h}".
 
-# the Video std/media plays, from a catalogue entry; the shown caption first
+# the Video std/media plays, from a catalogue entry: its captions are tracks,
+# the shown caption first, none showing until the viewer presses CC (or c),
+# which shows the first
 videoOf entry =
   ordered = (case Catalogue.shown entry.captions of
       O.Some c -> c :: L.filter (fn o -> o.object != c.object) entry.captions
@@ -222,11 +239,20 @@ thumb entry big =
 
 byline entry count = if entry.uploader == "" then plays count else "{entry.uploader} · {plays count}".
 
-# a video in the grid: its poster, title and byline; the whole card opens it
-card entry count = UI.linkBox { UI.stack | gap = 2 } "/watch/{entry.id}" [
+# a video's likes and comments, in words ("" when it has neither)
+talkText : Int -> Int -> String .
+talkText likes comments = S.join " · " (L.concat [
+  (if likes == 0 then Nil else if likes == 1 then ["1 like"] else ["{likes} likes"]),
+  (if comments == 0 then Nil else if comments == 1 then ["1 comment"] else ["{comments} comments"])]).
+
+# a video in the grid: its poster, title, byline, likes and comments; the
+# whole card opens it
+card entry count s = UI.linkBox { UI.stack | gap = 2 } "/watch/{entry.id}" [
   thumb entry True,
   UI.label { UI.txt | size = UI.Strong } entry.title,
-  UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } (byline entry count)].
+  UI.label { UI.txt | size = UI.Caption, tone = UI.Muted } (byline entry count),
+  UI.label { UI.txt | size = UI.Caption, tone = UI.Faint, hideEmpty = True }
+    (talkText (Social.likeCount entry.id s.likes) (Social.commentCount entry.id s.comments))].
 
 # a video in a list beside the player: a small poster and the title
 row entry count = UI.linkBox { UI.stack | gap = 0 } "/watch/{entry.id}" [
@@ -247,12 +273,45 @@ newest videos = L.sortBy (fn a b -> if a.published != b.published then (if a.pub
 
 # ---- the list of videos -----------------------------------------------------------------
 
-index who videos counts = frame who [
-  UI.hstack { UI.stack | align = UI.Baseline, gap = 3 } [
-    heading "Latest videos",
-    UI.label { UI.txt | tone = UI.Muted } (if videos == Nil then "" else if L.length videos == 1 then "1 video" else "{L.length videos} videos")],
-  if videos == Nil then empty "No videos yet." "Sign up and upload one, or run fpr sol tools/ingest.sol on the server for the sample."
-  else grid (L.map (fn v -> card v (playsIn counts v.id)) (newest videos))].
+# a page of the list: `shown` the videos on it, `total` how many there are in
+# all, in `order` at `page`; `s` the comments, likes and plays (social.fpr's
+# Social); `notice` what the account pages left to say (after a sign-up: save
+# the key file)
+index who notice shown total order page s = frame who (L.concat [
+  (if notice == "" or who == "" then Nil else [welcome notice]),
+  [UI.hstack { UI.stack | align = UI.Center, gap = 3, wrap = True } [
+    heading "Videos",
+    UI.label { UI.txt | tone = UI.Muted } (if total == 0 then "" else if total == 1 then "1 video" else "{total} videos"),
+    UI.space Unit,
+    sortBar order]],
+  (if total == 0 then [empty "No videos yet." "Sign up and upload one, or run fpr sol tools/ingest.sol on the server for the sample."]
+   else if shown == Nil then [empty "No videos on this page." "The list is shorter than that now.", UI.link { UI.txt | tone = UI.Accent } (listUrl order 1) "Back to the first page"]
+   else [grid (L.map (fn v -> card v (Social.playsOf v.id s.plays) s) shown)]),
+  pager order page (Social.pageCount pageSize total)]).
+
+# the orders, as links: the one shown is the primary button
+sortBar : String -> G.Node .
+sortBar order = UI.hstackWith { UI.stack | gap = 2, align = UI.Center, wrap = True } [G.Att "role" "navigation", G.Att "aria-label" "Sort the videos"]
+  (L.map (fn o -> case o of (k, label) ->
+      UI.linkBox { UI.stack | pad = 0 } (listUrl k 1) [UI.button { UI.btn | kind = (if k == order then UI.Primary else UI.Chip) }
+        (if k == order then [G.Att "aria-current" "true"] else Nil) label]) Social.orders).
+
+# the previous and next pages, when there is more than one
+pager : String -> Int -> Int -> List G.Node .
+pager order page pages =
+  if pages <= 1 then Nil
+  else [UI.hstackWith { UI.stack | gap = 3, align = UI.Center, justify = UI.Middle } [G.Att "role" "navigation", G.Att "aria-label" "Pages"] [
+    (if page > 1 then UI.linkBox { UI.stack | pad = 0 } (listUrl order (page - 1)) [UI.button { UI.btn | kind = UI.Pill } Nil "Previous"]
+     else UI.none Unit),
+    UI.label { UI.txt | tone = UI.Muted, tabular = True } "Page {page} of {pages}",
+    (if page < pages then UI.linkBox { UI.stack | pad = 0 } (listUrl order (page + 1)) [UI.button { UI.btn | kind = UI.Pill } Nil "Next"]
+     else UI.none Unit)]].
+
+# what the account pages left to say, with the key file's button
+welcome : String -> G.Node .
+welcome notice = UI.card { UI.panel | gap = 3, pad = 4, raised = True } [
+  UI.text UI.txt notice,
+  UI.hstack UI.stack [UI.button { UI.btn | kind = UI.Primary } [G.send codec SaveKey] "Save the key file"]].
 
 empty : String -> String -> G.Node .
 empty title detail = UI.card { UI.panel | pad = 5, gap = 2 } [
@@ -263,8 +322,10 @@ empty title detail = UI.card { UI.panel | pad = 5, gap = 2 } [
 
 # what the watch page knows besides the video: the viewer's username, whether
 # the details are being edited or the video retired, where ?t= starts it
-# (ms, -1 none), the notice of the last edit, the other videos and their plays
-watch who user engine most entry count editing confirming startAt notice others counts pending = frame who [
+# (ms, -1 none), the notice of the last edit, the other videos and their
+# plays, and `talk`: the likes and whether this viewer likes it, the comments (newest first) and how many to show,
+# the time now (seconds) and the notice of the last comment or like
+watch who user engine most entry count editing confirming startAt notice others counts pending talk = frame who [
   UI.hstack { UI.stack | gap = 5, align = UI.Start, vary = [UI.OnNarrow [UI.Stacked, UI.GapOf 4]] } [
     UI.vstackWith { UI.stack | gap = 3, fill = UI.Grow } (G.locals @Client { player = Media.initial engine (videoOf entry) })
       (L.concat [
@@ -273,15 +334,54 @@ watch who user engine most entry count editing confirming startAt notice others 
         [UI.label { UI.txt | size = UI.Title } entry.title,
          UI.hstack { UI.stack | gap = 2, align = UI.Center, wrap = True } [
            UI.text { UI.txt | tone = UI.Muted } (byline entry count),
+           likeButton entry talk,
            UI.space Unit,
            Media.renditionLabel { UI.txt | size = UI.Caption, tone = UI.Faint, tabular = True } @Client.player,
            UI.linkOut { UI.txt | size = UI.Caption, tone = UI.Muted } (object entry.progressive) "Download MP4"]],
         (if user != "" and user == entry.account then owner entry editing confirming notice else Nil),
         (if editing then Nil else details entry),
-        transcript entry pending]),
+        transcript entry pending,
+        comments entry user talk]),
     UI.vstackWith { UI.stack | gap = 3 } [G.utilities [G.Width (G.Px 360), G.FlexShrink 0], G.narrow [G.Width (G.Pct 100)]] (
       if others == Nil then Nil
       else UI.label { UI.txt | size = UI.Overline, tone = UI.Muted } "More videos" :: L.map (fn v -> row v (playsIn counts v.id)) others)]].
+
+# like the video, or take the like back: the primary button while liked
+likeButton entry talk = UI.button { UI.btn | kind = (if talk.liked then UI.Primary else UI.Pill) }
+  [G.send codec (Like entry.id), G.Att "aria-pressed" (if talk.liked then "true" else "false")]
+  (if talk.likes == 1 then "♥ 1 like" else "♥ {talk.likes} likes").
+
+# the comments: a box to write one (signed in), and the newest `talk.more`
+comments entry user talk =
+  total = L.length talk.comments;
+  [UI.card { UI.panel | gap = 3, pad = 4 } (L.concat [
+    [UI.hstack { UI.stack | gap = 2, align = UI.Baseline } [
+      UI.label { UI.txt | size = UI.Heading } "Comments",
+      UI.text { UI.txt | size = UI.Caption, tone = UI.Muted } "{total}"]],
+    (if user == "" then [UI.hstack { UI.stack | gap = 2, align = UI.Baseline } [
+        UI.link { UI.txt | tone = UI.Accent } "/signin" "Sign in",
+        UI.label { UI.txt | tone = UI.Muted } "or",
+        UI.link { UI.txt | tone = UI.Accent } "/register" "make an account",
+        UI.label { UI.txt | tone = UI.Muted } "to comment and like."]]
+     else [UI.input { UI.field | rows = 3, placeholder = "Add a comment" }
+             [G.bind @Acct.comment, G.Att "aria-label" "Comment", G.Att "maxlength" "{Social.maxComment}"],
+           UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
+             UI.button { UI.btn | kind = UI.Primary } [G.sendWith codec (Comment entry.id) @Acct.comment] "Comment"]]),
+    [UI.text { UI.txt | tone = UI.Warning, hideEmpty = True } talk.note],
+    (if total == 0 then [UI.label { UI.txt | tone = UI.Faint } "No comments yet."]
+     else L.map (fn c -> commentRow entry user talk.now c) (L.take talk.more talk.comments)),
+    (if total > talk.more then [UI.hstack UI.stack [UI.button { UI.btn | kind = UI.Pill } [G.send codec MoreComments] "Show more comments"]] else Nil)])].
+
+# a comment: who, when, the text; its author and the video's uploader may delete it
+commentRow entry user now c = UI.vstack { UI.stack | gap = 1 } [
+  UI.hstack { UI.stack | gap = 2, align = UI.Baseline, wrap = True } [
+    UI.label { UI.txt | size = UI.Strong } c.account,
+    UI.label { UI.txt | size = UI.Caption, tone = UI.Faint } (Social.ago now c.at),
+    UI.space Unit,
+    (if user != "" and (user == c.account or user == entry.account) then
+       UI.button { UI.btn | kind = UI.Quiet } [G.send codec (Uncomment entry.id c.key), G.Att "aria-label" "Delete the comment"] "Delete"
+     else UI.none Unit)],
+  UI.text { UI.txt | pre = True } c.text].
 
 # the screen, or why this video cannot play here
 player engine most entry =
@@ -476,6 +576,9 @@ details3 title desc tags = [G.assign @Acct.title title, G.assign @Acct.desc desc
 # the edit form filled
 editing3 : String -> String -> String -> List (String, String) .
 editing3 title desc tags = [G.assign @Acct.etitle title, G.assign @Acct.edesc desc, G.assign @Acct.etags tags].
+
+commentBox : String -> List (String, String) .
+commentBox t = [G.assign @Acct.comment t].
 
 searchBox : String -> List (String, String) .
 searchBox q = [G.assign @Acct.q q].

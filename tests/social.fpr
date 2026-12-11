@@ -1,0 +1,83 @@
+# Comments, likes, plays and the list's orders (social.fpr), and the caption
+# tracks std/media's CC button shows (pages.fpr's videoOf), each checked
+# without a server.
+Social = use "../src/social".
+Pages = use "../src/pages".
+Catalogue = use "../src/catalogue".
+Test = use "std/test".
+PR = use "std/program".
+F = use "std/file".
+S = use "std/string".
+L = use "std/list".
+
+lines = strJoin "\n" [
+  Social.commentLine 1 "a" "ada#aaaaaa" "first" 100,
+  Social.commentLine 2 "a" "bob#bbbbbb" "second" 200,
+  Social.commentLine 2 "a" "eve#eeeeee" "a reused key" 250,
+  Social.commentLine 3 "b" "ada#aaaaaa" "on b" 300,
+  Social.uncommentLine 1 400,
+  Social.likeLine True "a" "ada#aaaaaa",
+  Social.likeLine True "a" "ada#aaaaaa",
+  Social.likeLine True "a" "bob#bbbbbb",
+  Social.likeLine True "b" "bob#bbbbbb",
+  Social.likeLine False "a" "bob#bbbbbb",
+  Social.playLine "b", Social.playLine "b", Social.playLine "c",
+  "not json", "\{\"op\":\"comment\",\"video\":\"a\"}", ""].
+
+s = Social.parse lines.
+
+video id published title = { id = id, published = published, title = title }.
+
+videos = [video "a" 10 "Alpha", video "b" 30 "Beta", video "c" 20 "Gamma", video "d" 20 "Delta"].
+
+ids order = L.map (fn v -> v.id) (Social.sorted order s videos).
+
+entry captions =
+  e = Catalogue.entryOf "clip" "" 0 "";
+  { e | captions = captions }.
+
+caption object source = { object = object, lang = "en", label = source, source = source }.
+
+trackOf t = (t.src, t.shown).
+
+tracksOf e =
+  v = Pages.videoOf e;
+  L.map trackOf v.tracks.
+
+main =
+  root = "build/test-social-{Sys.timeUs Unit}";
+  appended = Social.append root (Social.likeLine True "x" "ada#aaaaaa");
+  loaded = Social.load root;
+  missing = Social.load "{root}-none";
+  _ = F.removeAll root;
+  both = entry [caption "m" "machine", caption "u" "uploader"];
+  PR.exit (Test.run [
+    Test.equal "comments: newest first, a removed one gone, a reused key and a malformed line skipped"
+      [(3, "on b"), (2, "second")] (L.map (fn c -> (c.key, c.text)) s.comments),
+    Test.equal "comments on a video" ["second"] (L.map (fn c -> c.text) (Social.commentsOn "a" s.comments)),
+    Test.equal "likes: one per account, an unlike takes it back" (1, 1, 0)
+      (Social.likeCount "a" s.likes, Social.likeCount "b" s.likes, Social.likeCount "c" s.likes),
+    Test.that "liked" (Social.liked "a" "ada#aaaaaa" s.likes and not (Social.liked "a" "bob#bbbbbb" s.likes)),
+    Test.equal "plays" (2, 1, 0) (Social.playsOf "b" s.plays, Social.playsOf "c" s.plays, Social.playsOf "a" s.plays),
+    Test.equal "order new: newest first, then by title" ["b", "d", "c", "a"] (ids "new"),
+    Test.equal "order top: plays, then newest" ["b", "c", "d", "a"] (ids "top"),
+    Test.equal "order comments: a tie goes to the newer" ["b", "a", "d", "c"] (ids "comments"),
+    Test.equal "order likes" ["b", "a", "d", "c"] (ids "likes"),
+    Test.equal "an order the address names, or new" ["top", "new", "new"] (L.map Social.orderOf ["top", "hot", ""]),
+    Test.equal "pages" (1, 1, 2, 3) (Social.pageCount 12 0, Social.pageCount 12 12, Social.pageCount 12 13, Social.pageCount 12 25),
+    Test.equal "a page's videos" ([3, 4], Nil) (Social.pageOf 2 2 [1, 2, 3, 4, 5], Social.pageOf 2 9 [1, 2, 3]),
+    Test.equal "the list's addresses" ["/", "/?sort=top", "/?sort=likes&page=3", "/?sort=new&page=2"]
+      [Pages.listUrl "new" 1, Pages.listUrl "top" 1, Pages.listUrl "likes" 3, Pages.listUrl "new" 2],
+    Test.equal "the list's pages from an address" [Pages.Index "new" 1, Pages.Index "top" 2, Pages.Index "new" 1, Pages.Index "comments" 1]
+      (L.map Pages.pageAt ["/", "/?sort=top&page=2", "/?sort=bogus&page=-4", "/?page=x&sort=comments"]),
+    Test.equal "comment text: what is wrong" ["Write something first.", "", "", "A comment cannot hold control characters.", "A comment is at most 2000 characters."]
+      (L.map Social.commentProblem ["  ", "fine", "two\nlines", "tab\there", S.repeat 2001 "x"]),
+    Test.equal "comments in the last hour" 1 (Social.recentBy "ada#aaaaaa" 3700 s.comments),
+    Test.equal "how long ago" ["just now", "1 minute ago", "5 hours ago", "2 days ago", "3 months ago", "1 year ago"]
+      (L.map (fn d -> Social.ago 100000000 (100000000 - d)) [10, 60, 18000, 172800, 86400 * 95, 86400 * 400]),
+    Test.equal "the file: appended, read back" (True, 1, 0)
+      ((case appended of Ok _ -> True | Err _ -> False), (case loaded of Ok l -> Social.likeCount "x" l.likes | Err _ -> 0 - 1),
+       (case missing of Ok l -> L.length l.likes | Err _ -> 0 - 1)),
+    Test.equal "tracks: every caption, the uploader's first, none showing until CC" [("/o/u", False), ("/o/m", False)] (tracksOf both),
+    Test.equal "tracks: none without captions" Nil (tracksOf (entry Nil))
+  ]).
