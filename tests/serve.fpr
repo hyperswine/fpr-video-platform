@@ -186,6 +186,7 @@ main =
     Test.equal "watch page: the uploader" True (S.contains "test · 0 plays" (body watch)),
     Test.equal "watch page: std/media's engine is in the page" True (S.contains "data-media" (body watch)),
     Test.equal "unknown video: says so" True (S.contains "There is no video called" (body noVideo)),
+    Test.equal "unknown video: a 404 that still carries its page" 404 (status noVideo),
     Test.equal "Connection: close is answered" "close" (header "connection" last),
     Test.equal "Connection: close then closes" "closed" endOfKeep,
     Test.equal "1.0: answered" 200 (status old),

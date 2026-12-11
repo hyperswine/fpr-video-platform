@@ -655,6 +655,13 @@ titleOf p = case p.page of
   | Pages.UploadPage -> "Upload"
   | Pages.Missing _ -> "Not found".
 
+# the HTTP status of a page's first paint: an address with nothing at it is a
+# 404 that still shows its page
+statusOf p = case p.page of
+    Pages.Watch id -> (case Catalogue.find id p.videos of O.Some _ -> 200 | O.None -> 404)
+  | Pages.Missing _ -> 404
+  | _ -> 200.
+
 tree engine most p = case p.page of
     Pages.Index order page -> Pages.index p.who p.notice p.listed p.total order page p.social
   | Pages.Watch id -> (case Catalogue.find id p.videos of
@@ -707,7 +714,7 @@ run s =
         | Err why -> _ = Sys.stderr "vp serve: {why}: starting with no comments, likes or plays\n"; Social.empty);
       init0 = withVideos raw { videos = Nil, docs = Nil, sessions = Nil, social = social, now = Clock.now Unit,
                    fails = Nil, signups = Nil, jobs = Nil, nextKey = Clock.now Unit * 1000 };
-      _ = Live.serveRouted
+      _ = Live.serveRoutedStatus
         { Live.routedDefaults | address = s.host, port = s.port, store = s.state, title = "Videos", journal = False,
           script = strJoin "" [LJ.src Unit, Media.script engine, Keys.script Pages.keys], body = UI.body, ready = s.ready,
           handlers = [("/o/", objects), ("/v/", objects), ("/health", objects)] }
@@ -715,5 +722,5 @@ run s =
           update = update s, fields = Nil, codec = codec,
           subs = subs,
           css = (fn p -> ""), cache = Unit, view = (fn sid p cache -> (G.renderStyled (tree engine most p), Unit)),
-          project = project s, same = (fn a b -> a == b), route = Pages.Arrive, title = titleOf };
+          project = project s, same = (fn a b -> a == b), route = Pages.Arrive, title = titleOf, status = statusOf };
       Unit.

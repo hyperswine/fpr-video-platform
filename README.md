@@ -169,7 +169,7 @@ until the server is restarted.
 fpr test tests/*.fpr
 ```
 
-That runs the twelve test files, 470 checks:
+That runs the twelve test files, 471 checks:
 
 - the store;
 - request heads, ranges and every response header, without a socket;
@@ -315,17 +315,19 @@ std/media (fprisc 0.20.0) removed both. What is left, and what the port hit:
   handlers read the head with std/stream and parse it with `src/http1.fpr`
   so HTTP/1.0 still closes unless asked, and 505 and 400 are still sent.
 - **std/live reads a request's head before the handler sees it,** with
-  std/http's fixed limits: a head over 64 KiB or 10 s idle ends the
-  connection without the 431 or 408 the old server sent, and
-  `OPTIONS *` is answered as a page.
-- **A routed page is always 200.** `/watch/nope` says there is no such video,
-  with status 200 (it was 404), and pages are not cached (decision D4).
-- **Records across modules.** A signature or a codec outside the module that
-  declares a record cannot name it: `Media.Machine`, `Catalogue.Entry` and
-  the model go without signatures, and the catalogue travels in a message
-  as plain tuples.
-- **No fsync and no exclusive create.**
-  - Neither `std/file.fpr` nor `std/os.fpr` has fsync or O_EXCL.
+  std/http's fixed limits. Since 0.22.0 a head over 64 KiB is a 431 and one
+  that stalls 10 s a 408, as the old server sent; `OPTIONS *` is still
+  answered as a page.
+- **Pages are not cached** (decision D4). A missing video is a 404 again
+  since 0.22.0 (`Live.serveRoutedStatus`); on 0.20 and 0.21 every routed page
+  was 200.
+- **Records across modules** could not be named outside their module on
+  0.19. Main fixed it before 0.21 (`Catalogue.Entry` works in a signature
+  and a codec); `Media.Machine`, `Catalogue.Entry` and the model still go
+  without signatures here, and the catalogue still travels as tuples.
+- **fsync and exclusive create came late.**
+  - 0.22.0 adds `File.sync`, mode `"x"`, `createText` and `writeDurable`;
+    the store does not use them yet.
   - The store renames a fully written, hash-checked file into place, but a
     machine crash soon after a write can leave a short object on some file
     systems. A second write of the same bytes notices; `vp verify` finds it.
@@ -350,13 +352,13 @@ std/media (fprisc 0.20.0) removed both. What is left, and what the port hit:
 - **No output name in `fpr.toml`.** `sol-vm/Project.hs:169-170` lists the
   manifest's keys. `fpr build` names the binary after the project
   (`build/fpr-video-platform`), hence `fpr build src/main.fpr -o build/vp`.
-- **`fpr build -o DIR/NAME` does not make `DIR`.**
+- **`fpr build -o DIR/NAME` did not make `DIR`** before 0.22.0.
   - `sol-vm/Build.hs:249-251` hands `-o` to the linker. It creates its cache
     directories, but not the output's.
   - In a fresh clone the build fails with `ld: open() failed ... for
     'build/vp'` and `fpr build: cc failed`, which does not point at the
     missing directory.
-  - Hence `mkdir -p build`, which the scripts do too.
+  - Hence `mkdir -p build`, which the scripts still do (for 0.21 and older).
 
 **Sharp edges:**
 
@@ -366,23 +368,24 @@ std/media (fprisc 0.20.0) removed both. What is left, and what the port hit:
     included. The type errors appeared there, not at the definition, and no
     warning names the clash.
   - `keep` (`:404`) does the same. These are now `transmit` and `alive`.
+  - Since 0.22.0 such a definition is refused with one error naming it.
 - **0.19.0's prelude claims `Bytes`.**
   - `core/builtin.fpr:363` and `:439` define a `Bytes` type and a `Bytes`
     struct in every program.
   - A user constructor named `Bytes` then fails where it is applied, with a
     unification error against the struct's fields; on 0.18.0 it works.
-  - Here it is `Held`.
+  - Here it is `Held`. Since 0.22.0 the constructor is refused by name.
 - **Sol reserves `run` and `exists`.** `sol-vm/Sol/Preamble.hs:276` and
   `:115` define them for every script. The ingest uses `capture` and
   `present`.
-- **`(e).field` does not parse.** A field of a call's result needs a binding
-  first.
+- **`(e).field` did not parse** before 0.22.0; the code still binds first.
 
 ## Toolchains
 
-`fpr.toml` pins FP-RISC 0.21.0. 0.20.0 cannot build it: std/ed25519 and
-std/signkey (the key accounts) are new in 0.21.0, as std/live's routes and
-std/media were in 0.20.0.
+`fpr.toml` pins FP-RISC 0.22.0. 0.21.0 cannot build it: std/media's CC
+button and std/live's `serveRoutedStatus` (the 404 pages) are new in 0.22.0,
+as std/ed25519 and std/signkey (the key accounts) were in 0.21.0 and std/live's
+routes and std/media in 0.20.0.
 
 ## Where it runs
 
