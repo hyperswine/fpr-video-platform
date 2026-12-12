@@ -225,4 +225,5 @@ panel sid steps work workUs =
       UI.text { UI.txt | size = UI.Caption } framePlaceholder,
       caption "What std/live sends this page for the change below: a slot patch carries only the dynamic values that changed; a structural patch splices the page's markup."],
     section "This page's work (server)" [UI.text { UI.txt | size = UI.Caption } "{work}, in {duration workUs}"],
-    section "What happened, newest first" (L.map stepRow rows)].
+    # the rows sit with no gap between them, so the unused ones take no room
+    section "What happened, newest first" [UI.vstack { UI.stack | gap = 0 } (L.map stepRow rows)]].
