@@ -80,10 +80,31 @@ script u = JS.program [JS.Strict, JS.Do (JS.Call (JS.Function Nil [
     JS.Const "screen" (m (n "document") "querySelector" [t "[data-screen]"]),
     JS.If (JS.Binary JS.And (n "screen") (JS.Binary JS.Equal (attr (n "screen") "data-screen") (n "path")))
       [run "finish" Nil] [run "start" [n "path",t "Loading…"]]],
+  # First paint may precede the socket. Remember only a Diagnostics toggle
+  # across connection setup. Never replay uploads, edits or destructive actions.
+  JS.Let "connected" (JS.Boolean False),
+  JS.Let "togglePending" (JS.Boolean False),
+  JS.Define "connecting" Nil [
+    JS.If (JS.Binary JS.And (JS.Unary JS.Not (n "connected")) (JS.Unary JS.Not (n "target")))
+      [run "start" [t "connect",t "Connecting…"]] Nil],
+  JS.Do (JS.Call (n "setTimeout") [n "connecting",JS.Number 350]),
+  listen "live:connected" [
+    JS.Assign (n "connected") (JS.Boolean True),
+    JS.If (JS.Binary JS.Equal (n "target") (t "connect")) [run "finish" Nil] Nil,
+    JS.If (n "togglePending") [
+      JS.Assign (n "togglePending") (JS.Boolean False),
+      JS.Const "button" (m (n "document") "querySelector" [t "[data-toggle-diagnostics]"]),
+      JS.If (n "button") [JS.Do (m (n "button") "click" Nil)] Nil] Nil],
   listen "click" [
     JS.If (m (JS.Array [f (n "e") "defaultPrevented", f (n "e") "button", f (n "e") "ctrlKey", f (n "e") "shiftKey", f (n "e") "metaKey", f (n "e") "altKey"]) "some" [n "Boolean"]) [JS.ReturnVoid] Nil,
     JS.Const "el" (f (n "e") "target"),
     JS.If (JS.Unary JS.Not (JS.OptionalField (n "el") "closest")) [JS.ReturnVoid] Nil,
+    JS.If (JS.Binary JS.And (JS.Unary JS.Not (n "connected")) (m (n "el") "closest" [t "[data-click]"])) [
+      JS.Do (m (n "e") "stopImmediatePropagation" Nil),
+      JS.If (m (n "el") "closest" [t "[data-toggle-diagnostics]"])
+        [JS.Assign (n "togglePending") (JS.Unary JS.Not (n "togglePending")), run "start" [t "connect",t "Connecting…"]]
+        [run "start" [t "connect",t "Connecting… Try again when connected."]],
+      JS.ReturnVoid] Nil,
     JS.Const "a" (m (n "el") "closest" [t "a[href]:not([download]):not([target])"]),
     JS.If (JS.Binary JS.And (n "a") (JS.Binary JS.Equal (f (n "a") "origin") (f (n "location") "origin")))
       [run "visit" [n "a"]] Nil,
@@ -93,7 +114,7 @@ script u = JS.program [JS.Strict, JS.Do (JS.Call (JS.Function Nil [
       [run "start" [t "search",t "Searching…"]] Nil],
   JS.Do (m (n "window") "addEventListener" [t "popstate", JS.Function Nil [run "visit" [n "location"]]]),
   JS.Do (m (n "window") "addEventListener" [t "pageshow", n "finish"]),
-  listen "live:disconnected" [run "finish" Nil],
+  listen "live:disconnected" [JS.Assign (n "connected") (JS.Boolean False), run "start" [t "connect", t "Reconnecting…"]],
   listen "live:frame" [
     JS.Const "screen" (m (n "document") "querySelector" [t "[data-screen]"]),
     JS.If (JS.Binary JS.And (n "screen") (JS.Binary JS.Equal (attr (n "screen") "data-screen") (JS.Choose (JS.Binary JS.Equal (n "target") (t "search")) (JS.Binary JS.Add (f (n "location") "pathname") (f (n "location") "search")) (n "target")))) [run "finish" Nil] Nil],

@@ -229,7 +229,7 @@ header ch =
   UI.space Unit,
   UI.hstack { UI.stack | gap = 3, align = UI.Center } (L.append [
     UI.button { UI.btn | kind = (if ch.diag then UI.Primary else UI.Quiet) }
-      [G.send codec ToggleDiag, G.Att "aria-pressed" (if ch.diag then "true" else "false"),
+      [G.send codec ToggleDiag, G.Att "data-toggle-diagnostics" "", G.Att "aria-pressed" (if ch.diag then "true" else "false"),
        G.Att "title" "What the browser and the server do for each thing you do here"] "Diagnostics"] (
     if who == "" then [
       UI.link { UI.txt | tone = UI.Muted } "/signin" "Sign in",
