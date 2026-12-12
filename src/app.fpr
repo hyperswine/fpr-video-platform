@@ -57,9 +57,10 @@ profile extbase.
 # ROOT/social.jsonl off the turn and applied when written (Logged).
 
 #
-# FORMS. Because the mirror runs every 300 ms, Upload and an edit are acted on
-# `dueMs` later (Due), when the fields typed just before the press have
-# arrived.
+# FORMS. The mirror runs every 300 ms, but the page also sends it just before
+# any other message, on the same connection; so when Upload or an edit's Save
+# arrives, the fields typed just before the press are already here, and the
+# press is acted on in its own turn.
 #
 # SEARCH (search.fpr). The search box's Enter moves the page to
 # /search?q=WORDS; on that page the results follow the box as it is typed
@@ -145,9 +146,6 @@ Job = Record { key : Int, kind : String, account : String, uploader : String, ti
 codec = Pages.codec.
 
 rescanMs = 5000.
-
-# how long a form's message waits for the fields mirrored just before it
-dueMs = 450.
 
 # the comments a watch page shows at first, and how many more a press shows
 firstComments = 20.
@@ -300,7 +298,7 @@ keyFailed sid why m =
   words = (if why == "unsupported" then "This browser cannot keep a key: it needs Ed25519 in WebCrypto (a current Chrome, Edge, Firefox or Safari) and a secure page (https)."
     else if why == "no key" then "This browser holds no key."
     else "The browser said: {why}");
-  (put sid { v | pending = False, registering = "", challenge = "", notice = words } m, Nil).
+  (put sid { v | heard = True, pending = False, registering = "", challenge = "", notice = words } m, Nil).
 
 saveKey sid m =
   v = seenOf sid m;
@@ -624,10 +622,10 @@ handle cfg sid msg m = case msg of
   | Pages.SignOut -> signOut sid m
   | Pages.Find q -> find sid q m
   | Pages.Picked file -> picked cfg sid file m
-  | Pages.Upload a b -> (m, [Live.After dueMs (Pages.UploadDue sid a b)])
+  | Pages.Upload a b -> upload cfg sid a b m
   | Pages.Jump id ms -> jump sid id ms m
   | Pages.Edit id -> edit sid id m
-  | Pages.SaveEdit id a b -> (m, [Live.After dueMs (Pages.EditDue sid id a b)])
+  | Pages.SaveEdit id a b -> saveEdit cfg sid id a b m
   | Pages.CancelEdit -> (put sid { (seenOf sid m) | editing = "", notice = "" } m, Nil)
   | Pages.Retire id -> retire cfg sid id m
   | Pages.ConfirmRetire id -> confirmRetire cfg sid id m
@@ -642,8 +640,6 @@ handle cfg sid msg m = case msg of
 driver cfg msg m = case msg of
     Pages.Rescan -> ({ m | now = Clock.now Unit }, [rescan cfg])
   | Pages.Scanned raw -> startNext cfg (withVideos raw m)
-  | Pages.UploadDue s title desc -> upload cfg s title desc m
-  | Pages.EditDue s id title desc -> saveEdit cfg s id title desc m
   | Pages.Proved s pub handle name why -> proved cfg s pub handle name why m
   | Pages.PieceKept s key at n why -> pieceKept cfg s key at n why m
   | Pages.Launched key why -> launched cfg key why m
@@ -668,6 +664,9 @@ othersOf id m = L.take 8 (Pages.newest (L.filter (fn v -> v.id != id) m.videos))
 project cfg sid m =
   v = seenOf sid m;
   watching = (case v.page of Pages.Watch id -> id | _ -> "");
+  # still finding out who the browser is: the page has not told its key, or
+  # its key's challenge is out (not a sign-up's, which says so itself)
+  checking = not v.heard or (v.key != "" and v.user == "" and v.pending and v.registering == "");
   t0 = Clock.monotonic Unit;
   (listed, total) = (case v.page of
       Pages.Index order page -> sorted = Social.sorted order m.social m.videos; (Social.pageOf Pages.pageSize page sorted, L.length sorted)
@@ -688,14 +687,14 @@ project cfg sid m =
     plays = m.social.plays, editing = v.editing, retiring = v.retiring, seek = v.seek,
     listed = listed, total = total,
     social = (case v.page of Pages.Index _ _ -> m.social | _ -> Social.empty),
-    talk = (if watching == "" then { liked = False, likes = 0, comments = Nil, more = v.more, now = m.now, note = "" }
+    talk = (if watching == "" then { liked = False, likes = 0, comments = Nil, more = v.more, now = m.now, note = "", checking = checking }
       else { liked = v.user != "" and Social.liked watching v.user m.social.likes,
         likes = Social.likeCount watching m.social.likes, comments = comments,
-        more = v.more, now = m.now, note = v.talkNote }),
+        more = v.more, now = m.now, note = v.talkNote, checking = checking }),
     others = (if watching == "" then Nil else othersOf watching m),
     pendingTranscript = watching != "" and L.any (fn j -> j.kind == "transcribe" and j.id == watching and (j.state == "queued" or j.state == "processing")) m.jobs,
     found = found,
-    q = v.q, registration = cfg.registration,
+    q = v.q, registration = cfg.registration, checking = checking,
     sid = sid, diag = v.diag, steps = (if v.diag then v.steps else Nil), work = (if v.diag then work else ""), workUs = (if v.diag then workUs else 0) }.
 
 # a projection without the time its work took: two that differ only there
@@ -719,7 +718,8 @@ statusOf p = case p.page of
   | _ -> 200.
 
 tree engine most p =
-  ch = { (Pages.chrome p.who) | diag = p.diag, panel = (if p.diag then Diag.panel p.sid p.steps p.work p.workUs else UI.none Unit) };
+  ch = { (Pages.chrome p.who) | diag = p.diag, panel = (if p.diag then Diag.panel p.sid p.steps p.work p.workUs else UI.none Unit),
+    checking = p.checking, searching = (case p.page of Pages.Search _ -> True | _ -> False) };
   case p.page of
     Pages.Index order page -> Pages.index ch p.notice p.listed p.total order page p.social
   | Pages.Watch id -> (case Catalogue.find id p.videos of

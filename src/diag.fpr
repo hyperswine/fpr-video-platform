@@ -89,8 +89,6 @@ pageText page = case page of
 sessionOf : Pages.Msg -> Int .
 sessionOf msg = case msg of
     Pages.Proved s _ _ _ _ -> s
-  | Pages.UploadDue s _ _ -> s
-  | Pages.EditDue s _ _ _ -> s
   | Pages.PieceKept s _ _ _ _ -> s
   | Pages.Changed s _ _ -> s
   | Pages.Logged s _ _ -> s
@@ -139,8 +137,6 @@ whatOf msg before after = case msg of
   | Pages.Like id -> O.Some ("page", "the like button on {id}")
   | Pages.ToggleDiag -> O.Some ("page", "Diagnostics on")
   | Pages.Proved _ _ _ _ why -> O.Some ("server", "the signature, checked off the turn, came back: {(if why == "" then "accepted" else if why == "new" then "accepted, account made" else short 60 why)}")
-  | Pages.UploadDue _ _ _ -> O.Some ("server", "the Publish message again, after the fields mirrored just before it arrived")
-  | Pages.EditDue _ _ _ _ -> O.Some ("server", "the Save message again, after the fields mirrored just before it arrived")
   | Pages.PieceKept _ _ at n why -> O.Some ("server", if why == "" then "a piece of the upload, decoded and appended to ROOT/tmp off the turn ({bytes n} at byte {at})" else "a piece could not be kept: {short 60 why}")
   | Pages.Changed _ id why -> O.Some ("server", if why != "" then "the change could not be written: {short 60 why}" else if id == "" then "the retiring was written" else "the details of {id} were written to its pointer")
   | Pages.Logged _ line why -> O.Some ("server", if why == "" then "{opOf line}, written to social.jsonl off the turn, now applied" else "a line could not be written: {short 60 why}")

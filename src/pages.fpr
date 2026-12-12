@@ -118,7 +118,8 @@ acct = { name = "", title = "", desc = "", tags = "", q = "", etitle = "", edesc
 #   Picked text               the file picker (std/view's uploadPieces): a file
 #                             chosen, or one piece of it the session asked for
 #   PieceKept sid key at n why  a piece written to ROOT/tmp off the turn
-#   Upload title description  the Upload button (the tags come mirrored)
+#   Upload title description  the Upload button (the tags come mirrored: the page
+#                             sends its mirror just before any message, so they are in)
 #   Jump id ms                a transcript line: play the video from there
 #   Edit id, SaveEdit id title description, CancelEdit    the uploader's edit
 #   Retire id, ConfirmRetire id, CancelRetire              the uploader's retiring
@@ -129,7 +130,6 @@ acct = { name = "", title = "", desc = "", tags = "", q = "", etitle = "", edesc
 #   Rescan, Scanned raw                  the catalogue read again
 #   Proved sid pub handle name why       a challenge's answer checked (accounts.fpr's prove;
 #                                        why: "" signed in, "new" signed up, else refused)
-#   UploadDue, EditDue                   a form's message again (with its sid), once its mirrored fields are in
 #   Stored sid key name bytes why        an upload written to ROOT/tmp ("" why: kept)
 #   Launched key why                     a job's process started ("" why: started)
 #   Poll, Polled key status              a job's status file read
@@ -143,8 +143,7 @@ Msg = Type (Arrive String | Saw String String | Rescan | Scanned (List (String, 
   | Edit String | SaveEdit String String String | CancelEdit
   | Retire String | ConfirmRetire String | CancelRetire
   | Comment String String | Uncomment String Int | MoreComments | Like String | ToggleDiag
-  | Proved Int String String String String | UploadDue Int String String
-  | EditDue Int String String String
+  | Proved Int String String String String
   | PieceKept Int Int Int Int String | Launched Int String | Poll | Polled Int String
   | Changed Int String String | Noted String | Logged Int String String).
 
@@ -199,11 +198,16 @@ formCard kids = UI.vstack { UI.stack | fill = UI.Slim, pad = 0 } [
 
 # what every page's frame holds besides the page: the signed-in handle (""
 # when nobody is), whether the diagnostics panel is open, and the panel
-# (app.fpr's, diag.fpr draws it; UI.none when closed)
-Chrome = Record { who : String, diag : Bool, panel : G.Node }.
+# (app.fpr's, diag.fpr draws it; UI.none when closed); whether the search box
+# sends each change at once (on the search page, where the results follow
+# it), and whether the session is still finding out who the browser is (the
+# page has not told its key yet, or the key's challenge is being answered):
+# the header then holds its account links back, so they do not show signed
+# out and then change
+Chrome = Record { who : String, diag : Bool, panel : G.Node, searching : Bool, checking : Bool }.
 
 chrome : String -> Chrome .
-chrome who = { who = who, diag = False, panel = UI.none Unit }.
+chrome who = { who = who, diag = False, panel = UI.none Unit, searching = False, checking = False }.
 
 # the page around `kids`: the forms' client state, the header, and the
 # diagnostics panel under the page when it is open
@@ -225,13 +229,15 @@ header ch =
       UI.label { UI.txt | size = UI.Heading, wrap = False } "Videos"]],
   UI.vstackWith { UI.stack | fill = UI.Grow } [G.utilities [G.MaxWidth (G.Px 560)], G.narrow [G.MaxWidth (G.Pct 100), G.Basis (G.Pct 100)]] [
     UI.input { UI.field | kind = UI.Search, placeholder = "Search titles, tags, descriptions, transcripts and comments", suggest = "off" }
-      [G.bind @Acct.q, G.enterWith codec Find @Acct.q, G.Att "aria-label" "Search"]],
+      (L.append [G.bind @Acct.q, G.enterWith codec Find @Acct.q, G.Att "aria-label" "Search"]
+        (if ch.searching then [G.syncNow] else Nil))],
   UI.space Unit,
   UI.hstack { UI.stack | gap = 3, align = UI.Center } (L.append [
     UI.button { UI.btn | kind = (if ch.diag then UI.Primary else UI.Quiet) }
       [G.send codec ToggleDiag, G.Att "aria-pressed" (if ch.diag then "true" else "false"),
        G.Att "title" "What the browser and the server do for each thing you do here"] "Diagnostics"] (
-    if who == "" then [
+    if ch.checking then Nil
+    else if who == "" then [
       UI.link { UI.txt | tone = UI.Muted } "/signin" "Sign in",
       UI.linkBox { UI.stack | pad = 0 } "/register" [UI.button { UI.btn | kind = UI.Primary } Nil "Sign up"]]
     else [
@@ -370,22 +376,30 @@ likeButton entry talk = UI.button { UI.btn | kind = (if talk.liked then UI.Prima
   [G.send codec (Like entry.id), G.Att "aria-pressed" (if talk.liked then "true" else "false")]
   (if talk.likes == 1 then "♥ 1 like" else "♥ {talk.likes} likes").
 
-# the comments: a box to write one (signed in), and the newest `talk.more`
+# the comments: a box to write one, and the newest `talk.more`. The box is
+# there whoever is looking, so the card keeps its shape while the session
+# finds out who the browser is (talk.checking) and after: signed in it takes
+# a comment; still checking it waits, greyed; signed out it says how to sign in
 comments entry user talk =
   total = L.length talk.comments;
+  writable = user != "" and not talk.checking;
+  greyed = [G.Att "disabled" ""];
   [UI.card { UI.panel | gap = 3, pad = 4 } (L.concat [
     [UI.hstack { UI.stack | gap = 2, align = UI.Baseline } [
       UI.label { UI.txt | size = UI.Heading } "Comments",
       UI.text { UI.txt | size = UI.Caption, tone = UI.Muted } "{total}"]],
-    (if user == "" then [UI.hstack { UI.stack | gap = 2, align = UI.Baseline } [
+    [UI.input { UI.field | rows = 3, placeholder = (if writable or talk.checking then "Add a comment" else "Sign in to comment") }
+       (L.append [G.bind @Acct.comment, G.Att "aria-label" "Comment", G.Att "maxlength" "{Social.maxComment}"]
+         (if writable then Nil else greyed))],
+    (if writable then [UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
+        UI.button { UI.btn | kind = UI.Primary } [G.sendWith codec (Comment entry.id) @Acct.comment] "Comment"]]
+     else if talk.checking then [UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
+        UI.button { UI.btn | kind = UI.Primary } greyed "Comment"]]
+     else [UI.hstack { UI.stack | gap = 2, align = UI.Baseline } [
         UI.link { UI.txt | tone = UI.Accent } "/signin" "Sign in",
         UI.label { UI.txt | tone = UI.Muted } "or",
         UI.link { UI.txt | tone = UI.Accent } "/register" "make an account",
-        UI.label { UI.txt | tone = UI.Muted } "to comment and like."]]
-     else [UI.input { UI.field | rows = 3, placeholder = "Add a comment" }
-             [G.bind @Acct.comment, G.Att "aria-label" "Comment", G.Att "maxlength" "{Social.maxComment}"],
-           UI.hstack { UI.stack | gap = 3, align = UI.Center, wrap = True } [
-             UI.button { UI.btn | kind = UI.Primary } [G.sendWith codec (Comment entry.id) @Acct.comment] "Comment"]]),
+        UI.label { UI.txt | tone = UI.Muted } "to comment and like."]]),
     [UI.text { UI.txt | tone = UI.Warning, hideEmpty = True } talk.note],
     (if total == 0 then [UI.label { UI.txt | tone = UI.Faint } "No comments yet."]
      else L.map (fn c -> commentRow entry user talk.now c) (L.take talk.more talk.comments)),
