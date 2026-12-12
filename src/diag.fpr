@@ -33,6 +33,7 @@ profile extbase.
 # without it, plus the slots of its own lines.
 
 Pages = use "pages".
+UploadWire = use "upload".
 Live = use "std/live".
 UI = use "std/ui".
 G = use "std/view".
@@ -120,11 +121,13 @@ whatOf msg before after = case msg of
   | Pages.SaveKey -> O.Some ("page", "Save the key file")
   | Pages.SignOut -> O.Some ("page", "Sign out")
   | Pages.Find q -> O.Some ("page", "Enter in the search box: \"{short 60 q}\"")
-  | Pages.Picked file -> O.Some ("page", case G.upload file of
-        G.UpStart name size -> "a file chosen: {short 40 name}, {bytes size}; the page sends it a piece at a time, when asked"
-      | G.UpPiece at b64 -> "the piece at byte {at}, as base64 in one WebSocket message ({bytes (strlen b64)})"
-      | G.UpTooLarge name size -> "a file chosen and refused by the page before sending: {bytes size}"
-      | G.UpBad why -> "the file picker sent something unexpected: {short 60 why}")
+  | Pages.Picked file -> O.Some ("page", case UploadWire.decode file of
+        Err why -> "the file picker sent something unexpected: {short 60 why}"
+      | Ok (selection, event) -> (case event of
+          G.UpStart name size -> "file {selection} chosen: {short 40 name}, {bytes size}; one piece at a time, when asked"
+        | G.UpPiece at b64 -> "file {selection}, piece at byte {at} ({bytes (strlen b64)} as base64)"
+        | G.UpTooLarge _ size -> "file {selection} refused by the page before sending: {bytes size}"
+        | G.UpBad why -> "file {selection}: {short 60 why}"))
   | Pages.Upload title _ -> O.Some ("page", "Publish \"{short 40 title}\"")
   | Pages.Jump id ms -> O.Some ("page", "a transcript line: play {id} from {ms / 1000} s")
   | Pages.Edit id -> O.Some ("page", "Edit details of {id}")

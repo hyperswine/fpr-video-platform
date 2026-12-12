@@ -1,0 +1,98 @@
+profile extbase.
+# One file selection per page. Every begin, piece, read failure, request and
+# stop carries that selection's number. A late order is not an order for the
+# File object currently in the picker. The server supplies the offsets; each
+# slice uses the existing std/view chunk size and WebSocket transport.
+G = use "std/view".
+Live = use "std/live".
+JS = use "std/javascript".
+S = use "std/string".
+
+eventName = "vp-upload".
+fileAttribute = "data-vp-file".
+limitAttribute = "data-vp-file-limit".
+
+picker : { enc : m -> Wire | r } -> m -> Int -> List G.Attr .
+picker codec msg limit = [G.Att "type" "file", G.Att "accept" "video/*",
+  G.Att fileAttribute (G.openWire 1 "+" codec msg), G.Att limitAttribute (str limit)].
+
+# The selection number precedes std/view's upload message. Only a fresh
+# selection can start or replace an upload. The caller matches all replies.
+decode : String -> Result (Int, G.Upload) String .
+decode wire =
+  colon = strIndexOf ":" wire;
+  if colon < 1 then Err "missing file selection"
+  else case S.toInt (S.left colon wire) of
+      Err why -> Err why
+    | Ok selection -> if selection <= 0 then Err "invalid file selection"
+      else
+        payload = S.dropLeft (colon + 1) wire;
+        Ok (selection, if payload == "read-error" then G.UpBad "the browser could not read the selected file" else G.upload payload).
+
+ask : Int -> Int -> Int -> Live.Cmd m .
+ask sid selection at = Live.Emit sid eventName "{selection}:{at}".
+
+name x = JS.Name x.
+text x = JS.Text x.
+field o x = JS.Field o x.
+call o x args = JS.Call (field o x) args.
+add a b = JS.Binary JS.Add a b.
+doc = name "document".
+
+# Use the regular live event bridge, just like std/signkey, rather than
+# opening another WebSocket or binding to input nodes replaced by patches.
+sendMessage u = JS.Define "sendUpload" ["selection", "payload"] [
+  JS.Do (call doc "dispatchEvent" [JS.New (name "CustomEvent") [text "live:send",
+    JS.Object [("detail", JS.Object [("msg", field (name "selection") "wire"),
+      ("arg", add (add (field (name "selection") "number") (text ":")) (name "payload"))])]]])].
+
+selectedFile u = JS.Function ["change"] [
+  JS.Const "input" (field (name "change") "target"),
+  JS.If (JS.Unary JS.Not (call (name "input") "hasAttribute" [text fileAttribute])) [JS.ReturnVoid] [],
+  JS.Const "file" (JS.Index (field (name "input") "files") (JS.Number 0)),
+  JS.If (JS.Unary JS.Not (name "file")) [JS.ReturnVoid] [],
+  JS.Assign (name "nextSelection") (add (name "nextSelection") (JS.Number 1)),
+  JS.Const "selection" (JS.Object [("file", name "file"), ("number", name "nextSelection"),
+    ("wire", call (name "input") "getAttribute" [text fileAttribute]), ("lastOffset", JS.Number (0 - 1))]),
+  JS.Const "size" (field (name "file") "size"),
+  JS.Const "tooLarge" (JS.Binary JS.Greater (name "size")
+    (JS.Unary JS.Plus (call (name "input") "getAttribute" [text limitAttribute]))),
+  JS.Assign (name "current") (JS.Choose (name "tooLarge") JS.Null (name "selection")),
+  JS.Do (JS.Call (name "sendUpload") [name "selection",
+    add (add (add (JS.Choose (name "tooLarge") (text "large:") (text "start:")) (name "size")) (text ":")) (field (name "file") "name")])].
+
+matchingSelection = JS.Binary JS.Equal (name "current") (name "selection").
+
+pieceRead u = JS.Function Nil [
+  JS.If matchingSelection [
+    JS.Const "data" (JS.Index (call (field (name "reader") "result") "split" [text ","]) (JS.Number 1)),
+    JS.Do (JS.Call (name "sendUpload") [name "selection",
+      add (add (add (text "piece:") (name "at")) (text ":")) (JS.Binary JS.Nullish (name "data") (text ""))])] []].
+
+readFailed u = JS.Function Nil [JS.If matchingSelection [
+  JS.Assign (name "current") JS.Null,
+  JS.Do (JS.Call (name "sendUpload") [name "selection", text "read-error"])] []].
+
+requestedPiece u = JS.Function ["order"] [
+  JS.Const "selection" (name "current"),
+  JS.If (JS.Unary JS.Not (name "selection")) [JS.ReturnVoid] [],
+  JS.Const "parts" (call (field (name "order") "detail") "split" [text ":"]),
+  JS.Const "number" (JS.Unary JS.Plus (JS.Index (name "parts") (JS.Number 0))),
+  JS.If (JS.Binary JS.NotEqual (name "number") (field (name "selection") "number")) [JS.ReturnVoid] [],
+  JS.Const "at" (JS.Unary JS.Plus (JS.Index (name "parts") (JS.Number 1))),
+  JS.If (JS.Unary JS.Not (call (name "Number") "isSafeInteger" [name "at"])) [JS.ReturnVoid] [],
+  JS.If (JS.Binary JS.Less (name "at") (JS.Number 0)) [JS.Assign (name "current") JS.Null, JS.ReturnVoid] [],
+  JS.If (JS.Binary JS.LessEqual (name "at") (field (name "selection") "lastOffset")) [JS.ReturnVoid] [],
+  JS.Assign (field (name "selection") "lastOffset") (name "at"),
+  JS.Const "reader" (JS.New (name "FileReader") Nil),
+  JS.Assign (field (name "reader") "onload") (pieceRead Unit),
+  JS.Assign (field (name "reader") "onerror") (readFailed Unit),
+  JS.Do (call (name "reader") "readAsDataURL" [call (field (name "selection") "file") "slice"
+    [name "at", add (name "at") (JS.Number G.pieceBytes)]])].
+
+script : Unit -> String .
+script u = JS.program [JS.Do (JS.Call (JS.Function Nil [
+  JS.Let "nextSelection" (JS.Number 0), JS.Let "current" JS.Null, sendMessage Unit,
+  JS.Do (call doc "addEventListener" [text "change", selectedFile Unit]),
+  JS.Do (call doc "addEventListener" [text "live:{eventName}", requestedPiece Unit]),
+  JS.Do (call doc "addEventListener" [text "live:disconnected", JS.Function Nil [JS.Assign (name "current") JS.Null]])]) Nil)].
