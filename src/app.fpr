@@ -108,6 +108,7 @@ Accounts = use "accounts".
 Ingest = use "ingest".
 Search = use "search".
 Social = use "social".
+Loading = use "loading".
 Diag = use "diag".
 L = use "std/list".
 S = use "std/string".
@@ -127,7 +128,7 @@ O = use "std/option".
 # of the last comment or like; whether the diagnostics panel is open, and
 # its steps (diag.fpr: when, who started it, what, what the turn did, the
 # turn's time in µs), newest first
-Seen = Record { page : Pages.Page, counted : Bool, state : String, seek : Int,
+Seen = Record { screenUrl : String, page : Pages.Page, counted : Bool, state : String, seek : Int,
   user : String, name : String, key : String, challenge : String, registering : String, notice : String, carry : Bool, pending : Bool,
   staged : Int, stagedName : String, note : String,
   receiving : Int, recvName : String, recvSize : Int, recvGot : Int,
@@ -153,7 +154,7 @@ dueMs = 450.
 firstComments = 20.
 
 fresh : Seen .
-fresh = { page = Pages.Index "new" 1, counted = False, state = "", seek = 0 - 1,
+fresh = { screenUrl = "/", page = Pages.Index "new" 1, counted = False, state = "", seek = 0 - 1,
   user = "", name = "", key = "", challenge = "", registering = "", notice = "", carry = False, pending = False, staged = 0, stagedName = "", note = "", receiving = 0, recvName = "", recvSize = 0, recvGot = 0,
   fName = "", fTags = "", fETags = "", q = "", editing = "", retiring = "",
   heard = False, moveOn = False, more = firstComments, talkNote = "", diag = False, steps = Nil }.
@@ -218,7 +219,7 @@ cleanUp root key = Live.Run (fn u ->
 arrive sid url m =
   v = seenOf sid m;
   page = Pages.pageAt url;
-  v2 = { v | page = page, counted = False, state = "", seek = (case page of Pages.Watch _ -> Pages.startOf url | _ -> 0 - 1),
+  v2 = { v | screenUrl = url, page = page, counted = False, state = "", seek = (case page of Pages.Watch _ -> Pages.startOf url | _ -> 0 - 1),
     editing = "", retiring = "", notice = (if v.pending or v.carry then v.notice else ""), carry = False,
     moveOn = False, more = firstComments, talkNote = "" };
   case page of
@@ -683,7 +684,7 @@ project cfg sid m =
         else "matched \"{Diag.short 40 (S.trim v.q)}\" against {L.length m.docs} videos and {L.length m.notes} comments: {L.length found} found")
     | Pages.Watch _ -> "gathered the video's {(if L.length comments == 1 then "1 comment" else "{L.length comments} comments")}, its likes, and the other videos"
     | _ -> "nothing to compute for this page");
-  { page = v.page, videos = m.videos, who = v.name, user = v.user, notice = v.notice,
+  { screenUrl = v.screenUrl, page = v.page, videos = m.videos, who = v.name, user = v.user, notice = v.notice,
     note = v.note, jobs = (if v.user == "" then Nil else jobsOf v.user m), maxMb = cfg.maxUpload / 1000000,
     plays = m.social.plays, editing = v.editing, retiring = v.retiring, seek = v.seek,
     listed = listed, total = total,
@@ -719,7 +720,7 @@ statusOf p = case p.page of
   | _ -> 200.
 
 tree engine most p =
-  ch = { (Pages.chrome p.who) | diag = p.diag, panel = (if p.diag then Diag.panel p.sid p.steps p.work p.workUs else UI.none Unit) };
+  ch = { (Pages.chrome p.who) | screenUrl = p.screenUrl, diag = p.diag, panel = (if p.diag then Diag.panel p.sid p.steps p.work p.workUs else UI.none Unit) };
   case p.page of
     Pages.Index order page -> Pages.index ch p.notice p.listed p.total order page p.social
   | Pages.Watch id -> (case Catalogue.find id p.videos of
@@ -791,11 +792,11 @@ run s =
                    fails = Nil, signups = Nil, jobs = Nil, nextKey = Clock.now Unit * 1000 });
       _ = Live.serveRoutedStatus
         { Live.routedDefaults | address = s.host, port = s.port, store = s.state, title = "Videos", journal = False,
-          script = strJoin "" [LJ.src Unit, Media.script engine, Keys.script Pages.keys], body = UI.body, ready = s.ready,
+          script = strJoin "" [LJ.src Unit, Media.script engine, Keys.script Pages.keys, "\n", Loading.script Unit], body = UI.body, ready = s.ready,
           handlers = [("/o/", objects), ("/v/", objects), ("/health", objects)] }
         { init = backlog s videos init0,
           update = update s, fields = Nil, codec = codec,
           subs = subs,
-          css = (fn p -> ""), cache = (Nil, Nil), view = (fn sid p cache -> paint engine most p cache),
+          css = (fn p -> Loading.css), cache = (Nil, Nil), view = (fn sid p cache -> paint engine most p cache),
           project = project s, same = (fn a b -> untimed a == untimed b), route = Pages.Arrive, title = titleOf, status = statusOf };
       Unit.

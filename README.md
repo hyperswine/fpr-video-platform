@@ -134,6 +134,12 @@ server's turn did with it and how long the turn took, the work the page's
 projection did (sorting, matching a search) and how long that took, and the
 frame std/live sends the page: a slot patch, a structural patch or the
 whole page, with its size on the wire and how long it took to render.
+While navigating or waiting for media, Diagnostics also shows elapsed
+time, the current player phase and the reported buffer in milliseconds.
+The overlay leaves the controls usable. Run
+`node tests/browser/loading.cjs http://127.0.0.1:8080` against a disposable
+sample store with Playwright Chromium to exercise these states.
+
 `src/diag.fpr` has the details, including what it does not show.
 
 `vp serve` lost two options with the port. `--web` named the player's

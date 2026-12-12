@@ -200,16 +200,16 @@ formCard kids = UI.vstack { UI.stack | fill = UI.Slim, pad = 0 } [
 # what every page's frame holds besides the page: the signed-in handle (""
 # when nobody is), whether the diagnostics panel is open, and the panel
 # (app.fpr's, diag.fpr draws it; UI.none when closed)
-Chrome = Record { who : String, diag : Bool, panel : G.Node }.
+Chrome = Record { screenUrl : String, who : String, diag : Bool, panel : G.Node }.
 
 chrome : String -> Chrome .
-chrome who = { who = who, diag = False, panel = UI.none Unit }.
+chrome who = { screenUrl = "/", who = who, diag = False, panel = UI.none Unit }.
 
 # the page around `kids`: the forms' client state, the header, and the
 # diagnostics panel under the page when it is open
 frame : Chrome -> List G.Node -> G.Node .
 frame ch kids = UI.page look { UI.stack | gap = 0, pad = 0, fill = UI.Wide } [
-  UI.vstackWith { UI.stack | gap = 0 } (G.locals @Acct acct) [
+  UI.vstackWith { UI.stack | gap = 0 } (G.Att "data-screen" ch.screenUrl :: G.Att "data-diagnostics" (if ch.diag then "on" else "off") :: G.locals @Acct acct) [
     header ch,
     UI.vstackWith { UI.stack | gap = 5, pad = 5, vary = [UI.OnNarrow [UI.PadOf 3, UI.GapOf 4]] } [column]
       (if ch.diag then L.append kids [ch.panel] else kids)]].
@@ -245,7 +245,7 @@ heading t = UI.label { UI.txt | size = UI.Title } t.
 
 # a thumbnail in a 16:9 box (letterboxed when it is not 16:9), the duration over its corner
 thumb entry big =
-  UI.layers UI.stack [G.utilities [G.AspectRatio 16 9, G.Overflow G.OverflowHidden, G.Radius (G.Px (if big then 12 else 8)),
+  UI.layers UI.stack [G.Att "data-photo" "", G.utilities [G.AspectRatio 16 9, G.Overflow G.OverflowHidden, G.Radius (G.Px (if big then 12 else 8)),
       G.Background (G.ThemeColour (G.NamedToken "bg-raised")), G.Width (G.Pct 100)]] [
     (if entry.thumb == "" then UI.none Unit
      else Media.image { Media.still | src = object entry.thumb, alt = "", fit = G.Contain } [G.utilities [G.Height (G.Pct 100)]]),
