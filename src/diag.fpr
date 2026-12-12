@@ -1,0 +1,228 @@
+profile extbase.
+# diag.fpr -- the diagnostics panel: what the browser and the server do for
+# each thing a viewer does (the header's Diagnostics button opens it, per
+# session; it stays open while the viewer moves between pages, which keep
+# the document, and closes when the page is loaded again).
+#
+# WHAT IT SHOWS, all of it measured, none of it made up:
+#
+#   - THIS FRAME: the frame std/live is about to send this session, worked
+#     out the way std/live works it out (std/live.fpr, `writing`): the same
+#     statics as the last frame means a slot patch (only the dynamic slots
+#     that changed), different statics a structural patch (std/live splices
+#     the markup), and the first frame of a connection is the first paint.
+#     With its size and the time the server took to render it. The readout
+#     is a dynamic slot the view fills in after rendering (`framePlaceholder`).
+#   (Not shown: the browser's own timing. std/live's runtime has a readout,
+#   the element with id "lv-wire", but its clock starts when the page sends
+#   and stops at the next SLOT patch, so after a route, whose frame is
+#   structural, it times an unrelated later frame. Timing every frame needs
+#   std/livejs to stop its clock at every frame.)
+#   - THIS PAGE: the work the session's projection did for its page (sorting
+#     the list, matching the search, gathering a video's comments) and how
+#     long it took, timed where it runs (app.fpr's project).
+#   - WHAT HAPPENED: the last `limit` steps, newest first: what the page sent
+#     (a route, a button, the mirrored fields) or what came back from work the
+#     server did off its turn, what the server's turn did (the session's page,
+#     the commands it gave: a route for the browser, an order for the player,
+#     work off the turn) and how long the turn took.
+#
+# THE PANEL HAS A FIXED SHAPE: every line of it is a dynamic slot (UI.text),
+# with `limit` rows whether or not they are used. So opening it does not turn
+# every frame into a structural patch: what it reports is what the page does
+# without it, plus the slots of its own lines.
+
+Pages = use "pages".
+Live = use "std/live".
+UI = use "std/ui".
+G = use "std/view".
+Clock = use "std/clock".
+S = use "std/string".
+L = use "std/list".
+O = use "std/option".
+
+# the steps a panel keeps
+limit = 25.
+
+# the dynamic text the view replaces with this frame's readout
+framePlaceholder = "~vp-frame~".
+
+# ---- words ------------------------------------------------------------------------------
+
+# at most `n` bytes of a text, never cut inside a UTF-8 character, with "..."
+# where it was cut
+short : Int -> String -> String .
+short n t =
+  if strlen t <= n then t
+  else
+    cut = L.fold (fn at k -> if at == k + 1 and charAt t k >= 128 and charAt t k < 192 then k else at) n (L.reverse (L.range 0 (n - 1)));
+    "{substr t 0 cut}...".
+
+# microseconds, in words: "840 µs", "3.2 ms"
+duration : Int -> String .
+duration us = if us < 1000 then "{us} µs" else "{us / 1000}.{(us % 1000) / 100} ms".
+
+bytes : Int -> String .
+bytes n = if n < 10000 then "{n} bytes" else "{n / 1000}.{(n % 1000) / 100} KB".
+
+# a time of day on the server's clock, to the second
+timeOfDay : Int -> String .
+timeOfDay secs =
+  l = Clock.local secs;
+  rem = l - ((if l >= 0 then l else l - 86399) / 86400) * 86400;
+  "{Clock.two (rem / 3600)}:{Clock.two ((rem % 3600) / 60)}:{Clock.two (rem % 60)}".
+
+pageText : Pages.Page -> String .
+pageText page = case page of
+    Pages.Index order n -> "the list, by {order}, page {n}"
+  | Pages.Watch id -> "watch {id}"
+  | Pages.Search q -> "search \"{short 40 q}\""
+  | Pages.SignInPage -> "sign in"
+  | Pages.RegisterPage -> "sign up"
+  | Pages.UploadPage -> "upload"
+  | Pages.Missing path -> "not found ({short 40 path})".
+
+# ---- steps ------------------------------------------------------------------------------
+
+# the session a driver message (sid 0) answers for; 0 when it answers for none
+sessionOf : Pages.Msg -> Int .
+sessionOf msg = case msg of
+    Pages.Proved s _ _ _ _ -> s
+  | Pages.UploadDue s _ _ -> s
+  | Pages.EditDue s _ _ _ -> s
+  | Pages.Stored s _ _ _ _ -> s
+  | Pages.Changed s _ _ -> s
+  | Pages.Logged s _ _ -> s
+  | _ -> 0.
+
+# the kind of line written to social.jsonl
+opOf : String -> String .
+opOf line =
+  if S.startsWith "\{\"op\":\"comment\"" line then "a comment"
+  else if S.startsWith "\{\"op\":\"uncomment\"" line then "a comment taken away"
+  else if S.startsWith "\{\"op\":\"like\"" line then "a like"
+  else if S.startsWith "\{\"op\":\"unlike\"" line then "a like taken back"
+  else if S.startsWith "\{\"op\":\"play\"" line then "a play"
+  else "a line".
+
+# who started a step and what it was: the message, and the session before and
+# after its turn (app.fpr's Seen). None for a message that is not a step.
+whatOf msg before after = case msg of
+    Pages.Arrive url -> O.Some ("page", "route {short 80 url}: the browser moved to the address (a link, back or forward, or the server's Visit) without loading a page, and sent it on the WebSocket")
+  | Pages.Saw id state -> O.Some ("page", "the player (std/media's engine) reported {state}")
+  | Pages.Mirror c -> O.Some ("page", strJoin "" ["mirrored its fields (std/live sends them every 300 ms while they change, and before any other message)",
+      (if c.q != before.q then ": the search box is \"{short 60 c.q}\"" else "")])
+  | Pages.Register name -> O.Some ("page", "Make the account, as \"{short 30 name}\"")
+  | Pages.KeyFound pub -> O.Some ("page", if pub == "" then "std/signkey: this browser holds no key" else "std/signkey: the browser's public key, {S.left 12 pub}...")
+  | Pages.KeySigned _ _ -> O.Some ("page", "std/signkey: the browser signed the challenge")
+  | Pages.KeyFailed why -> O.Some ("page", "std/signkey could not: {short 80 why}")
+  | Pages.SaveKey -> O.Some ("page", "Save the key file")
+  | Pages.SignOut -> O.Some ("page", "Sign out")
+  | Pages.Find q -> O.Some ("page", "Enter in the search box: \"{short 60 q}\"")
+  | Pages.Picked file -> O.Some ("page", "a file chosen, sent at once as base64 in one WebSocket message ({bytes (strlen file)})")
+  | Pages.Upload title _ -> O.Some ("page", "Publish \"{short 40 title}\"")
+  | Pages.Jump id ms -> O.Some ("page", "a transcript line: play {id} from {ms / 1000} s")
+  | Pages.Edit id -> O.Some ("page", "Edit details of {id}")
+  | Pages.SaveEdit id _ _ -> O.Some ("page", "Save the details of {id}")
+  | Pages.CancelEdit -> O.Some ("page", "Cancel the edit")
+  | Pages.Retire id -> O.Some ("page", "Retire {id}")
+  | Pages.ConfirmRetire id -> O.Some ("page", "Retire it: {id}")
+  | Pages.CancelRetire -> O.Some ("page", "Keep it")
+  | Pages.Comment id text -> O.Some ("page", "Comment on {id} ({bytes (strlen text)})")
+  | Pages.Uncomment id key -> O.Some ("page", "Delete comment {key} on {id}")
+  | Pages.MoreComments -> O.Some ("page", "Show more comments")
+  | Pages.Like id -> O.Some ("page", "the like button on {id}")
+  | Pages.ToggleDiag -> O.Some ("page", "Diagnostics on")
+  | Pages.Proved _ _ _ _ why -> O.Some ("server", "the signature, checked off the turn, came back: {(if why == "" then "accepted" else if why == "new" then "accepted, account made" else short 60 why)}")
+  | Pages.UploadDue _ _ _ -> O.Some ("server", "the Publish message again, after the fields mirrored just before it arrived")
+  | Pages.EditDue _ _ _ _ -> O.Some ("server", "the Save message again, after the fields mirrored just before it arrived")
+  | Pages.Stored _ _ name n why -> O.Some ("server", if why == "" then "the upload, written to ROOT/tmp off the turn ({bytes n})" else "the upload could not be written: {short 60 why}")
+  | Pages.Changed _ id why -> O.Some ("server", if why != "" then "the change could not be written: {short 60 why}" else if id == "" then "the retiring was written" else "the details of {id} were written to its pointer")
+  | Pages.Logged _ line why -> O.Some ("server", if why == "" then "{opOf line}, written to social.jsonl off the turn, now applied" else "a line could not be written: {short 60 why}")
+  | _ -> O.None.
+
+# a command of the turn, in words
+cmdText : Live.Cmd Pages.Msg -> String .
+cmdText c = case c of
+    Live.Visit _ url -> "sent the browser to {short 60 url} (a route: no reload)"
+  | Live.Navigate _ url -> "set the browser's address to {short 60 url}"
+  | Live.Emit _ channel _ -> (if channel == "locals" then "set fields on the page"
+      else if channel == "media" then "sent the player an order"
+      else if channel == "signkey" then "sent std/signkey an order"
+      else "sent the page a {channel} event")
+  | Live.Run _ -> "started work off the turn; its answer comes back as a message"
+  | Live.After ms _ -> "will hand itself a message in {ms} ms"
+  | Live.WriteFile _ text _ -> "writing a file off the turn ({bytes (strlen text)})"
+  | Live.Append _ _ _ -> "appending to a journal"
+  | Live.Put _ _ _ _ -> "writing the session store"
+  | Live.Now _ -> "reading the clock"
+  | Live.Took _ -> "timing"
+  | Live.Quit -> "stopping".
+
+# what the server's turn did for the session: what changed for it, and the
+# commands it gave
+didOf before after cmds =
+  pieces = L.concat [
+    (if after.page != before.page then ["the session's page is {pageText after.page}"] else Nil),
+    (if after.q != before.q then ["the search is \"{short 40 after.q}\""] else Nil),
+    (if after.user != before.user then [(if after.user == "" then "signed out" else "signed in as {after.user}")] else Nil),
+    (if after.notice != before.notice and after.notice != "" then ["notice: {short 60 after.notice}"] else Nil),
+    (if after.talkNote != before.talkNote and after.talkNote != "" then ["notice: {short 60 after.talkNote}"] else Nil),
+    (if after.note != before.note and after.note != "" then ["notice: {short 60 after.note}"] else Nil),
+    L.map cmdText cmds];
+  if pieces == Nil then "nothing changed for this session; the frame shows what changed on the page" else S.join "; " pieces.
+
+# ---- the frame ----------------------------------------------------------------------------
+
+total : List String -> Int .
+total xs = L.fold (fn n x -> n + strlen x) 0 xs.
+
+# this frame in words, from the last frame's (statics, dynamics) and this
+# one's: the frame is built with std/live's own functions, as its writer
+# builds it for a page on protocol 3 (std/live.fpr, `writing`: `delta` when
+# the statics are the same, else `structural`), so its kind and size are what
+# goes on the wire, give or take this line's own slot
+frameText : List String -> List String -> List String -> List String -> Int -> String .
+frameText s1 d1 s2 d2 us =
+  size = total s2 + total d2;
+  rendered = "rendered in {duration us}";
+  if s1 == Nil then "first paint of this connection: the whole page, {bytes size} of HTML ({L.length d2} dynamic slots), {rendered}"
+  else if s1 == s2 then
+    changes = Live.delta d1 d2 0 Nil;
+    frame = strJoin "" ["\{\"d\":\{", S.join "," changes, "}}"];
+    "slot patch: {L.length changes - 1} of {L.length d2} dynamic slots changed besides this line, {bytes (strlen frame)} on the wire; {rendered}"
+  else
+    frame = Live.structural 3 s1 d1 s2 d2;
+    (if S.startsWith "\{\"p\":3" frame then
+       "structural patch: the page's markup changed and std/live splices it: {bytes (strlen frame)} on the wire for a page of {bytes size}; {rendered}"
+     else "whole page: the markup changed too much to splice, so std/live sends it all again: {bytes (strlen frame)} on the wire; {rendered}").
+
+# ---- the panel ----------------------------------------------------------------------------
+
+caption t = UI.text { UI.txt | size = UI.Caption, tone = UI.Muted } t.
+
+section title kids = UI.vstack { UI.stack | gap = 1 } (UI.label { UI.txt | size = UI.Overline, tone = UI.Muted } title :: kids).
+
+# a step's two lines; an unused row has empty slots and shows nothing
+stepRow step = case step of (at, from, what, did, us) ->
+  UI.vstack { UI.stack | gap = 0 } [
+    UI.hstack { UI.stack | gap = 2, align = UI.Baseline } [
+      UI.text { UI.txt | size = UI.Caption, tone = UI.Faint, tabular = True, wrap = False, hideEmpty = True } (if at == 0 then "" else timeOfDay at),
+      UI.text { UI.txt | size = UI.Caption, tone = UI.Accent, wrap = False, hideEmpty = True } from,
+      UI.text { UI.txt | size = UI.Caption, fill = UI.Grow, hideEmpty = True } what,
+      UI.text { UI.txt | size = UI.Caption, tone = UI.Faint, tabular = True, wrap = False, hideEmpty = True } (if at == 0 then "" else "turn {duration us}")],
+    UI.text { UI.txt | size = UI.Caption, tone = UI.Muted, hideEmpty = True } did].
+
+# the panel for a session: its id, its steps (newest first), and its page's
+# work in words with how long it took
+panel sid steps work workUs =
+  rows = L.take limit (L.append steps (L.map (fn i -> (0, "", "", "", 0)) (L.range 1 limit)));
+  UI.card { UI.panel | gap = 3, pad = 4 } [
+    UI.hstack { UI.stack | gap = 2, align = UI.Baseline } [
+      UI.label { UI.txt | size = UI.Heading } "Diagnostics",
+      UI.text { UI.txt | size = UI.Caption, tone = UI.Muted } "session {sid}"],
+    section "This frame (server)" [
+      UI.text { UI.txt | size = UI.Caption } framePlaceholder,
+      caption "What std/live sends this page for the change below: a slot patch carries only the dynamic values that changed; a structural patch splices the page's markup."],
+    section "This page's work (server)" [UI.text { UI.txt | size = UI.Caption } "{work}, in {duration workUs}"],
+    section "What happened, newest first" (L.map stepRow rows)].

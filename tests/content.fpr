@@ -35,9 +35,19 @@ docs = [
   Search.doc "older" 100 "Hills of the Republic" Nil "Someone" "" Nil,
   Search.doc "newer" 400 "Republic parade" Nil "Someone" "" Nil].
 
-ids q = L.map (fn f -> f.id) (Search.find q docs).
+# comments on two of the videos
+notes = [
+  Search.note "anim" 1 "ada#k3f9x2" "The walk cycle on the scout looks great",
+  Search.note "older" 2 "bo#aaaaaa" "Which map is this? It reminds me of the parade.",
+  Search.note "anim" 3 "bo#aaaaaa" "Scout again!"].
 
-hitsOf q id = case L.find (fn f -> f.id == id) (Search.find q docs) of O.Some f -> L.map (fn h -> (h.field, h.at)) f.hits | O.None -> Nil.
+ids q = L.map (fn f -> f.id) (Search.find q docs notes).
+
+hitsOf q id = case L.find (fn f -> f.id == id) (Search.find q docs notes) of O.Some f -> L.map (fn h -> (h.field, h.at)) f.hits | O.None -> Nil.
+
+commentHits q id = case L.find (fn f -> f.id == id) (Search.find q docs notes) of
+    O.Some f -> L.filterMap (fn h -> if h.field == "comment" then O.Some (h.author, h.snippet) else O.None) f.hits
+  | O.None -> Nil.
 
 thumbOf : String -> String .
 thumbOf json = case Catalogue.entryOf "x" json 0 "" of e -> e.thumb.
@@ -100,6 +110,12 @@ main =
     Test.equal "search: nothing for an empty query" Nil (ids "  "),
     Test.equal "search: hits are the description and the cues that matched" [("description", 0 - 1), ("transcript", 2650)] (hitsOf "northern river" "river"),
     Test.equal "search: a cue hit carries its start" [("transcript", 30)] (hitsOf "demonstration" "river"),
+    Test.equal "search: comments are searched" ["anim"] (ids "walk cycle"),
+    Test.equal "search: a comment's author is searched" ["anim", "older"] (ids "bo"),
+    Test.equal "search: comment hits carry their author and text, one a comment" [("ada#k3f9x2", "The walk cycle on the scout looks great"), ("bo#aaaaaa", "Scout again!")]
+      (commentHits "scout" "anim"),
+    Test.equal "search: a comment ranks below every field of the video" ["newer", "older"] (ids "parade"),
+    Test.equal "search: words may come from a field and a comment" ["older"] (ids "republic map"),
     Test.equal "snippet: a short description whole" "abc def" (Search.around "abc def" "def" False),
     Test.that "snippet: a long one cut around the word, with ellipses"
       (case Search.around (strcat longDesc " needle here and more text after it to make it long enough to cut at the end too") "needle" False of

@@ -107,6 +107,7 @@ Accounts = use "accounts".
 Ingest = use "ingest".
 Search = use "search".
 Social = use "social".
+Diag = use "diag".
 L = use "std/list".
 S = use "std/string".
 O = use "std/option".
@@ -129,12 +130,15 @@ uploadCeiling = (16777216 - 4096) / 4 * 3.
 # tags, the search box); the video whose details it is editing or retiring;
 # whether the page has told its key once (heard) and a sign-in should move
 # to the list (moveOn); how many comments a watch page shows, and the notice
-# of the last comment or like
+# of the last comment or like; whether the diagnostics panel is open, and
+# its steps (diag.fpr: when, who started it, what, what the turn did, the
+# turn's time in µs), newest first
 Seen = Record { page : Pages.Page, counted : Bool, state : String, seek : Int,
   user : String, name : String, key : String, challenge : String, registering : String, notice : String, carry : Bool, pending : Bool,
   staged : Int, stagedName : String, note : String,
   fName : String, fTags : String, fETags : String, q : String, editing : String, retiring : String,
-  heard : Bool, moveOn : Bool, more : Int, talkNote : String }.
+  heard : Bool, moveOn : Bool, more : Int, talkNote : String,
+  diag : Bool, steps : List (Int, String, String, String, Int) }.
 
 # a job: its key (its files are ROOT/tmp/upload-KEY.*), its kind ("ingest" or
 # "transcribe"), whose, the title, video ID, description and tags, the state
@@ -157,7 +161,7 @@ fresh : Seen .
 fresh = { page = Pages.Index "new" 1, counted = False, state = "", seek = 0 - 1,
   user = "", name = "", key = "", challenge = "", registering = "", notice = "", carry = False, pending = False, staged = 0, stagedName = "", note = "",
   fName = "", fTags = "", fETags = "", q = "", editing = "", retiring = "",
-  heard = False, moveOn = False, more = firstComments, talkNote = "" }.
+  heard = False, moveOn = False, more = firstComments, talkNote = "", diag = False, steps = Nil }.
 
 seenOf sid m = case L.find (fn e -> case e of (s, _) -> s == sid) m.sessions of
     O.Some (_, v) -> v
@@ -167,6 +171,10 @@ put sid v m = { m | sessions = (sid, v) :: L.filter (fn e -> case e of (s, _) ->
 
 # a line for ROOT/social.jsonl, written off the turn and applied once written
 logLine cfg sid line = Live.Run (fn u -> Pages.Logged sid line (case Social.append cfg.root line of Ok _ -> "" | Err why -> why)).
+
+# the comments' search index (search.fpr's Note), made again whenever a
+# comment is made or taken away
+withNotes m = { m | notes = L.map (fn c -> Search.note c.video c.key c.account c.text) m.social.comments }.
 
 # the catalogue and its search index, from what was read on disk
 withVideos raw m =
@@ -557,7 +565,8 @@ logged sid line why m =
   if why != "" then (if sid == 0 then (m, [Live.Run (fn u -> _ = Sys.stderr "vp: {why}\n"; Pages.Noted "")])
     else talkNote sid "Not saved: {why}" m)
   else
-    m2 = { m | social = Social.stepLine m.social line };
+    m1 = { m | social = Social.stepLine m.social line };
+    m2 = (if S.startsWith "\{\"op\":\"comment\"" line or S.startsWith "\{\"op\":\"uncomment\"" line then withNotes m1 else m1);
     if sid != 0 and S.startsWith "\{\"op\":\"comment\"" line then (m2, [Live.setClient sid (Pages.commentBox "")]) else (m2, Nil).
 
 # ---- update -----------------------------------------------------------------------------------
@@ -571,8 +580,26 @@ update cfg ev m = case ev of
        (if v.staged > 0 then [cleanUp cfg.root v.staged] else Nil))
   | Live.Refused _ _ -> (m, Nil).
 
-# a session's message, or (sid 0) the answer of work the driver did
-message cfg sid msg m = case msg of
+# a session's message, or (sid 0) the answer of work the driver did, timed:
+# a session with the diagnostics panel open gets a step (diag.fpr)
+message cfg sid msg m =
+  t0 = Clock.monotonic Unit;
+  (m2, cmds) = handle cfg sid msg m;
+  us = Clock.monotonic Unit - t0;
+  s = (if sid == 0 then Diag.sessionOf msg else sid);
+  (stepped s msg (seenOf s m) us cmds m2, cmds).
+
+# the step a message made, for a session whose panel is open
+stepped s msg before us cmds m =
+  if s == 0 then m
+  else case L.find (fn e -> case e of (k, _) -> k == s) m.sessions of
+    O.None -> m
+  | O.Some (_, v) -> if not v.diag then m
+      else case Diag.whatOf msg before v of
+        O.None -> m
+      | O.Some (from, what) -> put s { v | steps = L.take Diag.limit ((Clock.now Unit, from, what, Diag.didOf before v cmds, us) :: v.steps) } m.
+
+handle cfg sid msg m = case msg of
     Pages.Arrive url -> arrive sid url m
   | Pages.Saw id state -> heard cfg sid id state m
   | Pages.Mirror c -> mirror sid c m
@@ -596,6 +623,7 @@ message cfg sid msg m = case msg of
   | Pages.Uncomment id key -> uncomment cfg sid id key m
   | Pages.MoreComments -> moreComments sid m
   | Pages.Like id -> like cfg sid id m
+  | Pages.ToggleDiag -> (put sid { (seenOf sid m) | diag = not (seenOf sid m).diag } m, Nil)
   | _ -> if sid != 0 then (m, Nil) else driver cfg msg m.
 
 driver cfg msg m = case msg of
@@ -627,9 +655,21 @@ othersOf id m = L.take 8 (Pages.newest (L.filter (fn v -> v.id != id) m.videos))
 project cfg sid m =
   v = seenOf sid m;
   watching = (case v.page of Pages.Watch id -> id | _ -> "");
+  t0 = Clock.monotonic Unit;
   (listed, total) = (case v.page of
       Pages.Index order page -> sorted = Social.sorted order m.social m.videos; (Social.pageOf Pages.pageSize page sorted, L.length sorted)
     | _ -> (Nil, 0));
+  found = (case v.page of
+      Pages.Search _ -> L.filterMap (fn f -> case Catalogue.find f.id m.videos of O.Some e -> O.Some (f, e) | O.None -> O.None) (Search.find v.q m.docs m.notes)
+    | _ -> Nil);
+  comments = (if watching == "" then Nil else Social.commentsOn watching m.social.comments);
+  workUs = Clock.monotonic Unit - t0;
+  work = (case v.page of
+      Pages.Index order page -> "sorted {L.length m.videos} videos by {order} and took page {page}: {L.length listed} of {total}"
+    | Pages.Search _ -> (if S.trim v.q == "" then "no search yet"
+        else "matched \"{Diag.short 40 (S.trim v.q)}\" against {L.length m.docs} videos and {L.length m.notes} comments: {L.length found} found")
+    | Pages.Watch _ -> "gathered the video's {(if L.length comments == 1 then "1 comment" else "{L.length comments} comments")}, its likes, and the other videos"
+    | _ -> "nothing to compute for this page");
   { page = v.page, videos = m.videos, who = v.name, user = v.user, notice = v.notice,
     note = v.note, jobs = (if v.user == "" then Nil else jobsOf v.user m), maxMb = cfg.maxUpload / 1000000,
     plays = m.social.plays, editing = v.editing, retiring = v.retiring, seek = v.seek,
@@ -637,14 +677,17 @@ project cfg sid m =
     social = (case v.page of Pages.Index _ _ -> m.social | _ -> Social.empty),
     talk = (if watching == "" then { liked = False, likes = 0, comments = Nil, more = v.more, now = m.now, note = "" }
       else { liked = v.user != "" and Social.liked watching v.user m.social.likes,
-        likes = Social.likeCount watching m.social.likes, comments = Social.commentsOn watching m.social.comments,
+        likes = Social.likeCount watching m.social.likes, comments = comments,
         more = v.more, now = m.now, note = v.talkNote }),
     others = (if watching == "" then Nil else othersOf watching m),
     pendingTranscript = watching != "" and L.any (fn j -> j.kind == "transcribe" and j.id == watching and (j.state == "queued" or j.state == "processing")) m.jobs,
-    found = (case v.page of
-        Pages.Search _ -> L.filterMap (fn f -> case Catalogue.find f.id m.videos of O.Some e -> O.Some (f, e) | O.None -> O.None) (Search.find v.q m.docs)
-      | _ -> Nil),
-    q = v.q, registration = cfg.registration }.
+    found = found,
+    q = v.q, registration = cfg.registration,
+    sid = sid, diag = v.diag, steps = (if v.diag then v.steps else Nil), work = (if v.diag then work else ""), workUs = (if v.diag then workUs else 0) }.
+
+# a projection without the time its work took: two that differ only there
+# show the same page (the panel's time waits for the next real change)
+untimed p = { p | workUs = 0 }.
 
 titleOf p = case p.page of
     Pages.Index _ _ -> "Videos"
@@ -662,16 +705,32 @@ statusOf p = case p.page of
   | Pages.Missing _ -> 404
   | _ -> 200.
 
-tree engine most p = case p.page of
-    Pages.Index order page -> Pages.index p.who p.notice p.listed p.total order page p.social
+tree engine most p =
+  ch = { (Pages.chrome p.who) | diag = p.diag, panel = (if p.diag then Diag.panel p.sid p.steps p.work p.workUs else UI.none Unit) };
+  case p.page of
+    Pages.Index order page -> Pages.index ch p.notice p.listed p.total order page p.social
   | Pages.Watch id -> (case Catalogue.find id p.videos of
-        O.Some v -> Pages.watch p.who p.user engine most v (Pages.playsIn p.plays id) (p.editing == id) (p.retiring == id) p.seek p.notice p.others p.plays p.pendingTranscript p.talk
-      | O.None -> Pages.missing p.who "There is no video called \"{id}\". It may have been retired.")
-  | Pages.Search _ -> Pages.search p.who p.q p.found p.plays
-  | Pages.SignInPage -> Pages.signin p.who p.notice p.registration
-  | Pages.RegisterPage -> Pages.register p.who p.notice p.registration
-  | Pages.UploadPage -> Pages.uploadPage p.who p.maxMb p.note p.jobs
-  | Pages.Missing path -> Pages.missing p.who "Nothing is at {path}.".
+        O.Some v -> Pages.watch ch p.user engine most v (Pages.playsIn p.plays id) (p.editing == id) (p.retiring == id) p.seek p.notice p.others p.plays p.pendingTranscript p.talk
+      | O.None -> Pages.missing ch "There is no video called \"{id}\". It may have been retired.")
+  | Pages.Search _ -> Pages.search ch p.q p.found p.plays
+  | Pages.SignInPage -> Pages.signin ch p.notice p.registration
+  | Pages.RegisterPage -> Pages.register ch p.notice p.registration
+  | Pages.UploadPage -> Pages.uploadPage ch p.maxMb p.note p.jobs
+  | Pages.Missing path -> Pages.missing ch "Nothing is at {path}.".
+
+# a page rendered; with the diagnostics panel open, the frame's readout
+# (diag.fpr) filled in from what the last frame was (`last`, the cache: its
+# statics and dynamics) and how long this render took
+paint engine most p last =
+  t0 = Clock.monotonic Unit;
+  (s2, d2) = G.renderStyled (tree engine most p);
+  if not p.diag then ((s2, d2), (s2, d2))
+  else
+    us = Clock.monotonic Unit - t0;
+    case last of (s1, d1) ->
+      line = Diag.frameText s1 d1 s2 d2 us;
+      d3 = L.map (fn x -> if x == Diag.framePlaceholder then line else x) d2;
+      ((s2, d3), (s2, d3)).
 
 # std/media's engine for ladders of up to `most` renditions
 engineFor most = { Media.engine | machine = Machine.table, abr = Abr.rule most,
@@ -712,8 +771,8 @@ run s =
       social = (case Social.load s.root of
           Ok soc -> soc
         | Err why -> _ = Sys.stderr "vp serve: {why}: starting with no comments, likes or plays\n"; Social.empty);
-      init0 = withVideos raw { videos = Nil, docs = Nil, sessions = Nil, social = social, now = Clock.now Unit,
-                   fails = Nil, signups = Nil, jobs = Nil, nextKey = Clock.now Unit * 1000 };
+      init0 = withNotes (withVideos raw { videos = Nil, docs = Nil, notes = Nil, sessions = Nil, social = social, now = Clock.now Unit,
+                   fails = Nil, signups = Nil, jobs = Nil, nextKey = Clock.now Unit * 1000 });
       _ = Live.serveRoutedStatus
         { Live.routedDefaults | address = s.host, port = s.port, store = s.state, title = "Videos", journal = False,
           script = strJoin "" [LJ.src Unit, Media.script engine, Keys.script Pages.keys], body = UI.body, ready = s.ready,
@@ -721,6 +780,6 @@ run s =
         { init = backlog s videos init0,
           update = update s, fields = Nil, codec = codec,
           subs = subs,
-          css = (fn p -> ""), cache = Unit, view = (fn sid p cache -> (G.renderStyled (tree engine most p), Unit)),
-          project = project s, same = (fn a b -> a == b), route = Pages.Arrive, title = titleOf, status = statusOf };
+          css = (fn p -> ""), cache = (Nil, Nil), view = (fn sid p cache -> paint engine most p cache),
+          project = project s, same = (fn a b -> untimed a == untimed b), route = Pages.Arrive, title = titleOf, status = statusOf };
       Unit.

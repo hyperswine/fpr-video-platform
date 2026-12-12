@@ -118,9 +118,19 @@ the threat model and the limits are in
 
 With `--whisper` (whisper.cpp's `whisper-cli`) and a model, every upload
 gets a transcript, and videos without one are queued when the server starts.
-`/search?q=` searches titles, tags, uploaders, descriptions and
-transcripts; a transcript hit opens the video at that moment. See
+`/search?q=` searches titles, tags, uploaders, descriptions,
+transcripts and comments (their text and their authors); a transcript hit
+opens the video at that moment, and a comment hit shows who wrote it. See
 [docs/2026-12-11-SIGN-UP-SEARCH-AND-TRANSCRIPTS.md](docs/2026-12-11-SIGN-UP-SEARCH-AND-TRANSCRIPTS.md).
+
+The header's **Diagnostics** button opens a panel under the page, for that
+browser tab only. It shows what each thing done on the page made happen: what
+the page sent (a route, a button, the mirrored form fields), what the
+server's turn did with it and how long the turn took, the work the page's
+projection did (sorting, matching a search) and how long that took, and the
+frame std/live sends the page: a slot patch, a structural patch or the
+whole page, with its size on the wire and how long it took to render.
+`src/diag.fpr` has the details, including what it does not show.
 
 `vp serve` lost two options with the port. `--web` named the player's
 directory, which is gone. `--idle-ms` and `--header-bytes` set how long a
@@ -146,7 +156,8 @@ until the server is restarted.
 | `src/accounts.fpr` | key accounts in `ROOT/keys.jsonl`: names, tags, challenges, proofs, the brake on refused signatures |
 | `src/ingest.fpr` | `vp ingest`: ffprobe's check, the ladder, the encode, the playlists and the pointer |
 | `src/catalogue.fpr` | the videos, read from their pointers; describe, captions, retire |
-| `src/search.fpr` | words, matching, ranking and snippets (the draft's 11.4) |
+| `src/search.fpr` | words, matching, ranking and snippets (the draft's 11.4), over videos and comments |
+| `src/diag.fpr` | the diagnostics panel: steps, the turn's and the projection's times, the frame std/live sends |
 | `src/vtt.fpr` | WebVTT: read, tidy, write |
 | `src/transcribe.fpr` | `vp transcribe`: ffmpeg's WAV, whisper.cpp, the caption in the pointer |
 | `src/serve.fpr` | the route handlers: `/o/`, `/v/`, `/health`, bodies streamed from the store |
@@ -180,7 +191,7 @@ That runs the twelve test files, 471 checks:
 - the ABR: the page's expression against the rules on 2018 cases, each rule,
   and a replay of six network traces through the expression;
 - the MP4 probe;
-- content: WebVTT, search words, matching, ranking and snippets, tags, and
+- content: WebVTT, search words, matching (comments too), ranking and snippets, tags, and
   describe, captions and retire on a scratch pointer;
 - accounts: the tests' signer against RFC 8032, names, tags and handles,
   adding, proving and removing accounts, the brake, video IDs, the ladder,

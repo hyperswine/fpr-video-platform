@@ -8,16 +8,23 @@
 # for byte. ASCII letters are lower-cased; nothing else is folded.
 #
 # MATCHING. A video matches when every word of the query is a word of its
-# text (title, tags, uploader, description, transcript); the last query word
-# may also be the start of a word, for search as you type.
+# text (title, tags, uploader, description, transcript) or of a comment on it
+# (its text or its author's handle); the last query word may also be the
+# start of a word, for search as you type. Each query word may be found in a
+# different field.
 #
 # RANKING. First by the highest-ranked field that holds a query word (title,
-# tags, uploader, description, transcript), then the newest first, then by ID.
-# There are no popularity signals.
+# tags, uploader, description, transcript, comments), then the newest first,
+# then by ID. There are no popularity signals.
 #
 # HITS. Where a video matched, for the results page: the description's
-# sentence around the first query word, and each transcript cue that holds a
-# query word, with its start (the result links there).
+# sentence around the first query word, each transcript cue that holds a
+# query word, with its start (the result links there), and each comment that
+# holds one, with its author.
+#
+# COMMENTS change while the catalogue does not, so they are their own index
+# (`Note`, `note`), rebuilt by the app whenever a comment is made or taken
+# away, and handed to `find` beside the videos.
 
 S = use "std/string".
 L = use "std/list".
@@ -55,6 +62,14 @@ doc id published title tags uploader description cues = { id = id, published = p
   tags = L.concatMap words tags, uploader = words uploader, description = description, descWords = words description,
   cues = L.map (fn c -> case c of (start, _, text) -> (start, text, words text)) cues }.
 
+# a comment's searchable text: the video it is on, its key, its author's
+# handle, its text, and the words of the handle and the text
+Note = Record { video : String, key : Int, author : String, text : String, words : List String }.
+
+note : String -> Int -> String -> String -> Note .
+note video key author text = { video = video, key = key, author = author, text = text,
+  words = L.append (words author) (words text) }.
+
 # ---- matching -----------------------------------------------------------------
 
 # does a word list hold query word q (`prefix`: a word starting with q will do)
@@ -71,39 +86,49 @@ terms query =
 inAny : (String, Bool) -> List (List String) -> Bool .
 inAny t lists = case t of (q, prefix) -> L.any (fn ws -> holds prefix q ws) lists.
 
-# the field rank a term reaches first in (0 title .. 4 transcript; 5 nowhere)
-rankOf : Doc -> (String, Bool) -> Int .
-rankOf d t =
-  fields = [[d.title], [d.tags], [d.uploader], [d.descWords], L.map (fn c -> case c of (_, _, ws) -> ws) d.cues];
+# the field rank a term reaches first in (0 title .. 4 transcript, 5 comments;
+# `nowhere` when none), given the comments on the video
+rankOf : Doc -> List Note -> (String, Bool) -> Int .
+rankOf d notes t =
+  fields = [[d.title], [d.tags], [d.uploader], [d.descWords], L.map (fn c -> case c of (_, _, ws) -> ws) d.cues,
+    L.map (fn n -> n.words) notes];
   (case L.find (fn p -> case p of (_, lists) -> inAny t lists) (L.indexedMap (fn i lists -> (i, lists)) fields) of
       O.Some (i, _) -> i
-    | O.None -> 5).
+    | O.None -> nowhere).
 
-# a hit: the field ("description" or "transcript"), the snippet, and for a
-# transcript where its cue starts (ms; -1 for a description)
-Hit = Record { field : String, snippet : String, at : Int }.
+nowhere = 6.
+
+# a hit: the field ("description", "transcript" or "comment"), the snippet,
+# for a transcript where its cue starts (ms; -1 otherwise), and for a comment
+# its author ("" otherwise)
+Hit = Record { field : String, snippet : String, at : Int, author : String }.
 
 # a matching video: its ID, its rank (lower first), and where it matched
 Found = Record { id : String, rank : Int, hits : List Hit, published : Int }.
 
-match : List (String, Bool) -> Doc -> O.Option Found .
-match ts d =
-  ranks = L.map (fn t -> rankOf d t) ts;
-  if ts == Nil or L.any (fn r -> r == 5) ranks then O.None
+match : List (String, Bool) -> List Note -> Doc -> O.Option Found .
+match ts allNotes d =
+  notes = L.filter (fn n -> n.video == d.id) allNotes;
+  ranks = L.map (fn t -> rankOf d notes t) ts;
+  if ts == Nil or L.any (fn r -> r == nowhere) ranks then O.None
   else
-    best = L.fold (fn m r -> if r < m then r else m) 5 ranks;
+    best = L.fold (fn m r -> if r < m then r else m) nowhere ranks;
     descHit = (case L.find (fn t -> inAny t [d.descWords]) ts of
-        O.Some (q, prefix) -> [{ field = "description", snippet = around d.description q prefix, at = -1 }]
+        O.Some (q, prefix) -> [{ field = "description", snippet = around d.description q prefix, at = -1, author = "" }]
       | O.None -> Nil);
     cueHits = L.filterMap (fn c -> case c of (start, text, ws) ->
-        if L.any (fn t -> inAny t [ws]) ts then O.Some { field = "transcript", snippet = text, at = start } else O.None) d.cues;
-    O.Some { id = d.id, rank = best, hits = L.append descHit cueHits, published = d.published }.
+        if L.any (fn t -> inAny t [ws]) ts then O.Some { field = "transcript", snippet = text, at = start, author = "" } else O.None) d.cues;
+    noteHits = L.filterMap (fn n ->
+        case L.find (fn t -> inAny t [n.words]) ts of
+          O.Some (q, prefix) -> O.Some { field = "comment", snippet = around n.text q prefix, at = -1, author = n.author }
+        | O.None -> O.None) notes;
+    O.Some { id = d.id, rank = best, hits = L.concat [descHit, cueHits, noteHits], published = d.published }.
 
-# the videos a query finds, best first
-find : String -> List Doc -> List Found .
-find query docs =
+# the videos a query finds, best first, given the comments (`notes`)
+find : String -> List Doc -> List Note -> List Found .
+find query docs notes =
   ts = terms query;
-  found = L.filterMap (fn d -> match ts d) docs;
+  found = L.filterMap (fn d -> match ts notes d) docs;
   L.sortBy (fn a b -> if a.rank != b.rank then Ord.int a.rank b.rank
       else if a.published != b.published then Ord.int b.published a.published
       else S.compare a.id b.id) (fn f -> f) found.
@@ -125,7 +150,7 @@ offsetOf t q prefix =
         else (hit, start)) (0 - 1, 0 - 1) (L.range 0 n);
   case found of (hit, _) -> hit.
 
-# up to about `span` bytes of the description around its first matching word,
+# up to about `span` bytes of a text (a description, a comment) around its first matching word,
 # cut at word boundaries and never inside a UTF-8 character, with "..." where
 # it was cut
 around : String -> String -> Bool -> String .
