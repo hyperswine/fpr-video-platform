@@ -51,6 +51,26 @@ frameOf payload =
 sendMsg conn msg = ST.write (frameOf (J.render (J.JObj [("msg", J.JStr (G.wire App.codec msg)), ("arg", J.JStr "")]))) conn.
 sendUpload conn file = ST.write (frameOf (J.render (J.JObj [("msg", J.JStr (G.openWire 1 "+" App.codec (Pages.Picked ""))), ("arg", J.JStr file)]))) conn.
 
+# a file as std/view's uploadPieces sends it: its size and name, then each piece
+# the session asks for. The pieces here are `piece` bytes, smaller than the
+# page's, so a small clip still takes several; the session takes any length.
+# Answers the pieces sent and the reader after the last.
+sendFile conn name bytes piece r0 =
+  size = strlen bytes;
+  _ = sendUpload conn "start:{size}:{name}";
+  Sys.loop (r0, 0, 0) (fn st -> case st of (r, n, at0) ->
+    if at0 >= size then (False, st)
+    else
+      (frame, _, r2) = until "\"emit\":\"upload\"" 10000 r;
+      at = (case frame of
+          Ok t -> (case J.parse t of Ok doc -> (case S.toInt (field "detail" doc) of Ok k -> k | Err _ -> 0 - 1) | Err _ -> 0 - 1)
+        | Err _ -> 0 - 1);
+      if at < 0 then (False, (r2, n, size))
+      else
+        len = (if size - at < piece then size - at else piece);
+        _ = sendUpload conn "piece:{at}:{E.base64 (substr bytes at len)}";
+        (True, (r2, n + 1, at + len))).
+
 bigEndian : String -> Int .
 bigEndian b = L.fold (fn n i -> n * 256 + charAt b i) 0 (L.range 0 (strlen b - 1)).
 
@@ -189,8 +209,13 @@ main =
   (uploadPage, pageSeen, r5b) = until "Upload a video" 5000 r5a;
   # the file, as the picker sends it, then Upload
   t0 = Sys.timeUs Unit;
-  _ = sendUpload c "clip.mp4:{E.base64 clipBytes}";
-  (received, _, r6) = until "is here: give it a title" 10000 r5b;
+  # a file over the limit, as the page would announce it (a page refuses it
+  # itself; the session refuses it too)
+  _ = sendUpload c "start:12000001:huge.mov";
+  (tooBig, _, r5bb) = until "the limit is" 5000 r5b;
+  (r5c, pieces, _) = sendFile c "clip.mp4" clipBytes 16384 r5bb;
+  _ = print "# the clip in {pieces} pieces";
+  (received, _, r6) = until "is here: give it a title" 10000 r5c;
   _ = sendMsg c (Pages.Mirror (form "" "Terra, Clips  #Testing" ""));
   _ = sendMsg c (Pages.Upload "  An End-to-End Clip! " "A generated test pattern with a sine tone, for the zeppelin check.");
   (doneFrame, progress, r7) = until "/watch/an-end-to-end-clip" 120000 r6;
@@ -326,7 +351,9 @@ main =
     Test.that "sign-up: the name is trimmed and lower-cased, the tag the key's" (S.contains "tester#eh7ddx" accountSeen),
     Test.equal "the key file is offered under the handle" ("save", "") (orderOf saveFrame),
     Test.that "the upload page, with the handle" (isOk uploadPage and S.contains "tester#eh7ddx" pageSeen),
+    Test.that "a file over the limit is refused" (isOk tooBig),
     Test.that "the file is received" (isOk received),
+    Test.that "the clip came in several pieces, each asked for" (pieces > 1),
     Test.that "the upload reaches Done, linked to its watch page" (isOk doneFrame),
     Test.that "it was shown working on the way" (S.contains "working" progress),
     Test.equal "the pointer: the description" "A generated test pattern with a sine tone, for the zeppelin check." (field "description" pointer),

@@ -115,7 +115,9 @@ acct = { name = "", title = "", desc = "", tags = "", q = "", etitle = "", edesc
 #   KeySigned pub sig         std/signkey: the page's signature of the session's challenge
 #   KeyFailed why             std/signkey: an order the page could not carry out
 #   Find words                the search box's Enter
-#   Picked "name:base64"      the file picker's file (std/view's uploadWith)
+#   Picked text               the file picker (std/view's uploadPieces): a file
+#                             chosen, or one piece of it the session asked for
+#   PieceKept sid key at n why  a piece written to ROOT/tmp off the turn
 #   Upload title description  the Upload button (the tags come mirrored)
 #   Jump id ms                a transcript line: play the video from there
 #   Edit id, SaveEdit id title description, CancelEdit    the uploader's edit
@@ -143,7 +145,7 @@ Msg = Type (Arrive String | Saw String String | Rescan | Scanned (List (String, 
   | Comment String String | Uncomment String Int | MoreComments | Like String | ToggleDiag
   | Proved Int String String String String | UploadDue Int String String
   | EditDue Int String String String
-  | Stored Int Int String Int String | Launched Int String | Poll | Polled Int String
+  | PieceKept Int Int Int Int String | Launched Int String | Poll | Polled Int String
   | Changed Int String String | Noted String | Logged Int String String).
 
 codec = @Msg.
@@ -558,8 +560,8 @@ uploadPage ch maxMb note jobs =
       UI.vstack { UI.stack | fill = UI.Grow } [UI.card { UI.panel | gap = 4, pad = 5, raised = True } [
         heading "Upload a video",
         UI.text { UI.txt | tone = UI.Muted }
-          "A video file of up to {maxMb} MB, in any format ffmpeg reads (MP4, MOV, WebM, MKV...). Choosing the file sends it; Publish then puts it on the site.",
-        UI.labelled "1. The file" (UI.input UI.field [G.Att "accept" "video/*", G.uploadWith codec (Picked "")]),
+          "A video file of up to {maxMb} MB, in any format ffmpeg reads (MP4, MOV, WebM, MKV...). Choosing the file sends it, a piece at a time, with its progress below; Publish then puts it on the site.",
+        UI.labelled "1. The file" (UI.input UI.field [G.Att "accept" "video/*", G.uploadPieces codec (Picked "") (maxMb * 1000000)]),
         UI.labelled "2. Title" (UI.input UI.field [G.bind @Acct.title]),
         UI.labelled "Description (optional)" (UI.input { UI.field | rows = 4, placeholder = "What is it about? Search reads this." } [G.bind @Acct.desc]),
         UI.labelled "Tags (optional)" (UI.input { UI.field | placeholder = "words, separated by spaces or commas" } [G.bind @Acct.tags]),

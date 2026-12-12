@@ -156,9 +156,5 @@ main =
     Test.that "probe: no duration" (S.contains "no duration" (errText (Ingest.sourceOf (probeJson videoStream "\{\"format_name\": \"matroska\"}")))),
     Test.equal "probe: ms from ffprobe's decimal" 47083 (Ingest.millis "47.083333"),
     # the upload's size, read from its base64
-    Test.equal "upload size: padded twice" 4 (App.decodedSize "aGVsbA=="),
-    Test.equal "upload size: padded once" 5 (App.decodedSize "aGVsbG8="),
-    Test.equal "upload size: unpadded" 6 (App.decodedSize "aGVsbG8h"),
-    Test.equal "upload ceiling: what a 16 MiB message holds as base64" 12579840 App.uploadCeiling,
     Test.equal "grouped" "12,345,678" (App.grouped 12345678)
   ]).

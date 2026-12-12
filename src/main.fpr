@@ -39,7 +39,7 @@ Transcribe = use "transcribe".
 
 usage = strJoin "\n" [
   "usage: vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--quiet]",
-  "                 [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--max-upload-mb=12] [--ingest-limit-s=1800]",
+  "                 [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--max-upload-mb=500] [--ingest-limit-s=1800]",
   "                 [--lockout-after=5] [--lockout-s=900]",
   "                 [--registration=open|closed] [--signups-per-hour=20] [--uploads-per-day=20]",
   "                 [--whisper=whisper-cli --whisper-model=FILE [--vad-model=FILE]]",
@@ -126,15 +126,14 @@ serveCommand opts operands =
   root = option "root" "data" opts;
   host = option "host" "127.0.0.1" opts;
   if operands != Nil then PR.fail 2 "vp serve takes no operands\n{usage}"
-  else case numbers [("port", 8080), ("max-upload-mb", 12), ("ingest-limit-s", 1800),
+  else case numbers [("port", 8080), ("max-upload-mb", 500), ("ingest-limit-s", 1800),
       ("lockout-after", 5), ("lockout-s", 900), ("signups-per-hour", 20), ("uploads-per-day", 20)] opts of
     Err why -> PR.fail 2 why
   | Ok ns ->
       port = valueOf "port" ns;
       mb = valueOf "max-upload-mb" ns;
       if port > 65535 then PR.fail 2 "--port must be at most 65535"
-      else if mb < 1 or mb * 1000000 > App.uploadCeiling then
-        PR.fail 2 "--max-upload-mb must be from 1 to {App.uploadCeiling / 1000000}: std/live reads a WebSocket message of at most 16 MiB, and a file travels in one as base64"
+      else if mb < 1 then PR.fail 2 "--max-upload-mb must be at least 1"
       else if valueOf "lockout-after" ns < 1 then PR.fail 2 "--lockout-after must be at least 1"
       else if not (L.member (option "registration" "open" opts) ["open", "closed"]) then PR.fail 2 "--registration is open or closed"
       else if given "whisper" opts and not (given "whisper-model" opts) then PR.fail 2 "--whisper needs --whisper-model, the model file"

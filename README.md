@@ -71,7 +71,7 @@ The `vp` command:
 
 ```text
 vp serve  [--root=data] [--host=127.0.0.1] [--port=8080] [--quiet]
-          [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--max-upload-mb=12] [--ingest-limit-s=1800]
+          [--ffmpeg=ffmpeg] [--ffprobe=ffprobe] [--max-upload-mb=500] [--ingest-limit-s=1800]
           [--lockout-after=5] [--lockout-s=900]
           [--registration=open|closed] [--signups-per-hour=20] [--uploads-per-day=20]
           [--whisper=PROG --whisper-model=FILE [--vad-model=FILE]]
@@ -109,8 +109,12 @@ comments, likes and plays are kept in `ROOT/social.jsonl`. The player's CC
 button (std/media's) shows a video's captions. See
 [docs/2026-12-11-COMMENTS-LIKES-SORTING-CAPTIONS.md](docs/2026-12-11-COMMENTS-LIKES-SORTING-CAPTIONS.md).
 
-An account uploads at `/upload` (up to
-`--max-upload-mb`, at most 12 because of std/live's 16 MiB message). `vp
+An account uploads at `/upload` (up to `--max-upload-mb`, 500 by default).
+The page checks the size before sending anything, then sends the file in
+3 MiB pieces, each when the server asks for it (std/view's `uploadPieces`),
+so no WebSocket message comes near std/live's 16 MiB; the server decodes each
+piece and appends it to `ROOT/tmp` off its turn, and the page shows the
+progress. `vp
 serve` runs each upload through `vp ingest`, one at a time, with the ffmpeg
 and ffprobe it is given (on the mini: `/opt/homebrew/bin/...`). The design,
 the threat model and the limits are in

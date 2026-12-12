@@ -90,7 +90,7 @@ sessionOf msg = case msg of
     Pages.Proved s _ _ _ _ -> s
   | Pages.UploadDue s _ _ -> s
   | Pages.EditDue s _ _ _ -> s
-  | Pages.Stored s _ _ _ _ -> s
+  | Pages.PieceKept s _ _ _ _ -> s
   | Pages.Changed s _ _ -> s
   | Pages.Logged s _ _ -> s
   | _ -> 0.
@@ -119,7 +119,11 @@ whatOf msg before after = case msg of
   | Pages.SaveKey -> O.Some ("page", "Save the key file")
   | Pages.SignOut -> O.Some ("page", "Sign out")
   | Pages.Find q -> O.Some ("page", "Enter in the search box: \"{short 60 q}\"")
-  | Pages.Picked file -> O.Some ("page", "a file chosen, sent at once as base64 in one WebSocket message ({bytes (strlen file)})")
+  | Pages.Picked file -> O.Some ("page", case G.upload file of
+        G.UpStart name size -> "a file chosen: {short 40 name}, {bytes size}; the page sends it a piece at a time, when asked"
+      | G.UpPiece at b64 -> "the piece at byte {at}, as base64 in one WebSocket message ({bytes (strlen b64)})"
+      | G.UpTooLarge name size -> "a file chosen and refused by the page before sending: {bytes size}"
+      | G.UpBad why -> "the file picker sent something unexpected: {short 60 why}")
   | Pages.Upload title _ -> O.Some ("page", "Publish \"{short 40 title}\"")
   | Pages.Jump id ms -> O.Some ("page", "a transcript line: play {id} from {ms / 1000} s")
   | Pages.Edit id -> O.Some ("page", "Edit details of {id}")
@@ -136,7 +140,7 @@ whatOf msg before after = case msg of
   | Pages.Proved _ _ _ _ why -> O.Some ("server", "the signature, checked off the turn, came back: {(if why == "" then "accepted" else if why == "new" then "accepted, account made" else short 60 why)}")
   | Pages.UploadDue _ _ _ -> O.Some ("server", "the Publish message again, after the fields mirrored just before it arrived")
   | Pages.EditDue _ _ _ _ -> O.Some ("server", "the Save message again, after the fields mirrored just before it arrived")
-  | Pages.Stored _ _ name n why -> O.Some ("server", if why == "" then "the upload, written to ROOT/tmp off the turn ({bytes n})" else "the upload could not be written: {short 60 why}")
+  | Pages.PieceKept _ _ at n why -> O.Some ("server", if why == "" then "a piece of the upload, decoded and appended to ROOT/tmp off the turn ({bytes n} at byte {at})" else "a piece could not be kept: {short 60 why}")
   | Pages.Changed _ id why -> O.Some ("server", if why != "" then "the change could not be written: {short 60 why}" else if id == "" then "the retiring was written" else "the details of {id} were written to its pointer")
   | Pages.Logged _ line why -> O.Some ("server", if why == "" then "{opOf line}, written to social.jsonl off the turn, now applied" else "a line could not be written: {short 60 why}")
   | _ -> O.None.
@@ -149,6 +153,7 @@ cmdText c = case c of
   | Live.Emit _ channel _ -> (if channel == "locals" then "set fields on the page"
       else if channel == "media" then "sent the player an order"
       else if channel == "signkey" then "sent std/signkey an order"
+      else if channel == "upload" then "asked the page for a piece of its file"
       else "sent the page a {channel} event")
   | Live.Run _ -> "started work off the turn; its answer comes back as a message"
   | Live.After ms _ -> "will hand itself a message in {ms} ms"

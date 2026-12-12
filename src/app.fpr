@@ -96,6 +96,7 @@ LJ = use "std/livejs".
 Media = use "std/media".
 Clock = use "std/clock".
 F = use "std/file".
+E = use "std/encoding".
 P = use "std/path".
 Proc = use "std/proc".
 Abr = use "abr".
@@ -111,13 +112,6 @@ Diag = use "diag".
 L = use "std/list".
 S = use "std/string".
 O = use "std/option".
-
-# the largest upload a WebSocket message can carry: std/live reads a message
-# of at most 16 MiB (std/live.fpr, readingRouted: WS.receiveOnly 16777216),
-# and the file travels in it as base64 (4 bytes for 3) after its name and the
-# message's own few dozen bytes, allowed 4 KiB here
-uploadCeiling : Int .
-uploadCeiling = (16777216 - 4096) / 4 * 3.
 
 # what a session shows and who it is: its page, whether it has counted a play
 # there, the player's last state and a seek waiting for it to begin (-1:
@@ -136,6 +130,7 @@ uploadCeiling = (16777216 - 4096) / 4 * 3.
 Seen = Record { page : Pages.Page, counted : Bool, state : String, seek : Int,
   user : String, name : String, key : String, challenge : String, registering : String, notice : String, carry : Bool, pending : Bool,
   staged : Int, stagedName : String, note : String,
+  receiving : Int, recvName : String, recvSize : Int, recvGot : Int,
   fName : String, fTags : String, fETags : String, q : String, editing : String, retiring : String,
   heard : Bool, moveOn : Bool, more : Int, talkNote : String,
   diag : Bool, steps : List (Int, String, String, String, Int) }.
@@ -159,7 +154,7 @@ firstComments = 20.
 
 fresh : Seen .
 fresh = { page = Pages.Index "new" 1, counted = False, state = "", seek = 0 - 1,
-  user = "", name = "", key = "", challenge = "", registering = "", notice = "", carry = False, pending = False, staged = 0, stagedName = "", note = "",
+  user = "", name = "", key = "", challenge = "", registering = "", notice = "", carry = False, pending = False, staged = 0, stagedName = "", note = "", receiving = 0, recvName = "", recvSize = 0, recvGot = 0,
   fName = "", fTags = "", fETags = "", q = "", editing = "", retiring = "",
   heard = False, moveOn = False, more = firstComments, talkNote = "", diag = False, steps = Nil }.
 
@@ -215,7 +210,7 @@ tmpFile root key ext = P.join (P.join root "tmp") "upload-{key}.{ext}".
 
 # remove an upload's files (off the turn)
 cleanUp root key = Live.Run (fn u ->
-  _ = L.each (fn ext -> F.remove (tmpFile root key ext)) ["b64", "status", "status.part", "log"];
+  _ = L.each (fn ext -> F.remove (tmpFile root key ext)) ["b64", "video", "status", "status.part", "log"];
   Pages.Noted "").
 
 # ---- arriving -----------------------------------------------------------------------------
@@ -247,8 +242,8 @@ found cfg sid pub0 m =
   v = { v0 | heard = True, moveOn = v0.heard and pub != "" and pub != v0.key };
   if pub == "" then
     (put sid { v | key = "", challenge = "", user = "", name = "", staged = 0, stagedName = "", editing = "", retiring = "",
-       pending = v.registering != "" and v.pending } m,
-     (if v.staged > 0 then [cleanUp cfg.root v.staged] else Nil))
+       receiving = 0, recvName = "", recvSize = 0, recvGot = 0, pending = v.registering != "" and v.pending } m,
+     L.append (if v.staged > 0 then [cleanUp cfg.root v.staged] else Nil) (if v.receiving > 0 then [cleanUp cfg.root v.receiving] else Nil))
   else if v.user != "" and pub == v.key then (put sid v m, Nil)
   else challenge cfg sid { v | key = pub, user = "", name = "" } m.
 
@@ -358,35 +353,52 @@ grouped n =
   k = strlen t;
   strJoin "" (L.map (fn i -> if i > 0 and (k - i) % 3 == 0 then ",{substr t i 1}" else substr t i 1) (L.range 0 (k - 1))).
 
-# the bytes a base64 text decodes to
-decodedSize : String -> Int .
-decodedSize b64 =
-  n = strlen b64;
-  pad = if n >= 2 and substr b64 (n - 2) 2 == "==" then 2 else if n >= 1 and substr b64 (n - 1) 1 == "=" then 1 else 0;
-  n / 4 * 3 - pad.
-
+# the file picker (std/view's uploadPieces): the page says what it chose and
+# the session asks for the file a piece at a time, writing each piece off the
+# turn before it asks for the next; so the pieces arrive in order, one at a
+# time, and the session always knows how far it has got
 picked cfg sid file m =
   v = seenOf sid m;
-  at = strIndexOf ":" file;
-  name = if at < 0 then "the file" else S.left at file;
-  b64 = if at < 0 then file else S.dropLeft (at + 1) file;
-  bytes = decodedSize b64;
-  key = m.nextKey;
-  old = (if v.staged > 0 then [cleanUp cfg.root v.staged] else Nil);
+  old = L.append (if v.staged > 0 then [cleanUp cfg.root v.staged] else Nil) (if v.receiving > 0 then [cleanUp cfg.root v.receiving] else Nil);
+  cleared = { v | staged = 0, stagedName = "", receiving = 0, recvName = "", recvSize = 0, recvGot = 0 };
   if v.user == "" then (m, Nil)
-  else if bytes > cfg.maxUpload then
-    (put sid { v | staged = 0, stagedName = "", note = "{name} is {grouped bytes} bytes: the limit is {grouped cfg.maxUpload} bytes ({cfg.maxUpload / 1000000} MB)." } m, old)
-  else if bytes == 0 then (put sid { v | staged = 0, stagedName = "", note = "{name} is empty." } m, old)
-  else (put sid { v | staged = 0, stagedName = "", note = "Receiving {name}..." } { m | nextKey = key + 1 },
-    Live.WriteFile (tmpFile cfg.root key "b64") b64 (fn r -> case r of
-        Ok _ -> Pages.Stored sid key name bytes ""
-      | Err why -> Pages.Stored sid key name bytes why) :: old).
+  else case G.upload file of
+      G.UpStart name size ->
+        (if size > cfg.maxUpload then (put sid { cleared | note = tooLarge cfg name size } m, Live.askPiece sid (0 - 1) :: old)
+         else if size == 0 then (put sid { cleared | note = "{name} is empty." } m, Live.askPiece sid (0 - 1) :: old)
+         else
+           key = m.nextKey;
+           (put sid { cleared | receiving = key, recvName = name, recvSize = size, note = receivingNote name 0 size } { m | nextKey = key + 1 },
+            Live.askPiece sid 0 :: old))
+    | G.UpTooLarge name size -> (put sid { cleared | note = tooLarge cfg name size } m, old)
+    | G.UpPiece at b64 ->
+        key = v.receiving;
+        (if key == 0 or at != v.recvGot then (m, Nil)
+         else (m, [Live.Run (fn u -> case E.fromBase64 b64 of
+             Err why -> Pages.PieceKept sid key at 0 "the piece is not base64: {why}"
+           | Ok bytes -> (if at + strlen bytes > v.recvSize or strlen bytes == 0 then Pages.PieceKept sid key at 0 "the file is not the size the page said"
+               else case F.appendText (tmpFile cfg.root key "video") bytes of
+                   Ok _ -> Pages.PieceKept sid key at (strlen bytes) ""
+                 | Err why -> Pages.PieceKept sid key at 0 why))]))
+    | G.UpBad why -> (put sid { cleared | note = "The file could not be sent: {why}" } m, Live.askPiece sid (0 - 1) :: old).
 
-stored cfg sid key name bytes why m =
+tooLarge cfg name size = "{name} is {grouped size} bytes: the limit is {grouped cfg.maxUpload} bytes ({cfg.maxUpload / 1000000} MB).".
+
+receivingNote name got size = "Receiving {name}: {megabytes got} of {megabytes size} ({got * 100 / size}%)...".
+
+# a piece written (or not): ask for the next, or the file is here
+pieceKept cfg sid key at n why m =
   v = seenOf sid m;
-  if why != "" then (put sid { v | note = "The file could not be kept: {why}" } m, [cleanUp cfg.root key])
-  else if v.user == "" then (m, [cleanUp cfg.root key])
-  else (put sid { v | staged = key, stagedName = name, note = "{name} ({megabytes bytes}) is here: give it a title and press Publish." } m, Nil).
+  if v.receiving != key then (m, [cleanUp cfg.root key])
+  else if why != "" then
+    (put sid { v | receiving = 0, recvName = "", recvSize = 0, recvGot = 0, note = "The file could not be kept: {why}" } m,
+     [Live.askPiece sid (0 - 1), cleanUp cfg.root key])
+  else
+    got = at + n;
+    (if got >= v.recvSize then
+       (put sid { v | receiving = 0, recvName = "", recvSize = 0, recvGot = 0, staged = key, stagedName = v.recvName,
+          note = "{v.recvName} ({megabytes got}) is here: give it a title and press Publish." } m, Nil)
+     else (put sid { v | recvGot = got, note = receivingNote v.recvName got v.recvSize } m, [Live.askPiece sid got])).
 
 # is a video ID in use: a video, a pointer on disk, or a job's
 taken cfg m id = L.any (fn e -> e.id == id) m.videos or L.any (fn j -> j.kind == "ingest" and j.id == id and j.state != "failed") m.jobs
@@ -401,6 +413,7 @@ upload cfg sid title0 desc0 m =
   desc = S.trim desc0;
   now = Clock.now Unit;
   if v.user == "" then (m, Nil)
+  else if v.receiving > 0 then (put sid { v | note = "Wait for the file to arrive: {receivingNote v.recvName v.recvGot v.recvSize}" } m, Nil)
   else if v.staged == 0 then (put sid { v | note = "Choose a file first." } m, Nil)
   else if title == "" then (put sid { v | note = "Give the video a title." } m, Nil)
   else if not (Accounts.validText title) then (put sid { v | note = "A title cannot hold control characters." } m, Nil)
@@ -444,7 +457,7 @@ launch cfg j =
       [cfg.vp, "ingest", "--root={cfg.root}", "--id={j.id}", "--title={j.title}", "--uploader={j.uploader}",
        "--account={j.account}", "--description={j.description}", "--tags={S.join " " j.tags}",
        "--ffmpeg={cfg.ffmpeg}", "--ffprobe={cfg.ffprobe}", "--limit-s={cfg.ingestLimitS}",
-       "--status={status}", "--base64", "--", tmpFile cfg.root j.key "b64"]);
+       "--status={status}", "--", tmpFile cfg.root j.key "video"]);
   argv = L.append ["/bin/sh", "-c", "log=$1; shift; exec \"$@\" </dev/null >\"$log\" 2>&1 &", "sh", tmpFile cfg.root j.key "log"] command;
   case Proc.run argv of
     Err why -> why
@@ -577,7 +590,7 @@ update cfg ev m = case ev of
   | Live.Left sid ->
       v = seenOf sid m;
       ({ m | sessions = L.filter (fn e -> case e of (s, _) -> s != sid) m.sessions },
-       (if v.staged > 0 then [cleanUp cfg.root v.staged] else Nil))
+       L.append (if v.staged > 0 then [cleanUp cfg.root v.staged] else Nil) (if v.receiving > 0 then [cleanUp cfg.root v.receiving] else Nil))
   | Live.Refused _ _ -> (m, Nil).
 
 # a session's message, or (sid 0) the answer of work the driver did, timed:
@@ -632,7 +645,7 @@ driver cfg msg m = case msg of
   | Pages.UploadDue s title desc -> upload cfg s title desc m
   | Pages.EditDue s id title desc -> saveEdit cfg s id title desc m
   | Pages.Proved s pub handle name why -> proved cfg s pub handle name why m
-  | Pages.Stored s key name bytes why -> stored cfg s key name bytes why m
+  | Pages.PieceKept s key at n why -> pieceKept cfg s key at n why m
   | Pages.Launched key why -> launched cfg key why m
   | Pages.Poll -> poll cfg m
   | Pages.Polled key status -> polled cfg key status m
@@ -759,7 +772,10 @@ run s =
     | _ -> Unit) (Ingest.thumbs s.root s.ffmpeg (L.map (fn r -> case r of (id, _, _, _) -> id) (Catalogue.read s.root)));
   raw = Catalogue.read s.root;
   videos = Catalogue.entries raw;
-  most = Catalogue.most videos;
+  # the player is built for the largest ladder ingest can make, not only the
+  # largest stored: an upload with more renditions than any video yet must
+  # play without a restart
+  most = (if Catalogue.most videos > L.length Ingest.ladder then Catalogue.most videos else L.length Ingest.ladder);
   engine = engineFor most;
   cfg = Serve.config s.root s.quiet;
   objects = Serve.handler cfg;
