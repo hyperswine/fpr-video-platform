@@ -111,10 +111,11 @@ button (std/media's) shows a video's captions. See
 
 An account uploads at `/upload` (up to `--max-upload-mb`, 500 by default).
 The page checks the size before sending anything, then sends the file in
-3 MiB pieces, each when the server asks for it (std/view's `uploadPieces`),
+3 MiB pieces, each when the server asks for it (`src/upload.fpr`),
 so no WebSocket message comes near std/live's 16 MiB; the server decodes each
 piece and appends it to `ROOT/tmp` off its turn, and the page shows the
-progress. `vp
+progress. Orders name a file selection, so a late request or rejection
+from an earlier selection cannot read or clear its replacement. `vp
 serve` runs each upload through `vp ingest`, one at a time, with the ffmpeg
 and ffprobe it is given (on the mini: `/opt/homebrew/bin/...`). The design,
 the threat model and the limits are in
@@ -184,7 +185,7 @@ until the server is restarted.
 fpr test tests/*.fpr
 ```
 
-That runs the twelve test files, 471 checks:
+The suite covers:
 
 - the store;
 - request heads, ranges and every response header, without a socket;
@@ -202,6 +203,7 @@ That runs the twelve test files, 471 checks:
   reading ffprobe's answer;
 - comments, likes, plays and the list's orders and pages, and the caption
   tracks;
+- file selection rollover, write reservations and late acknowledgements;
 - an upload end to end: sign up over a WebSocket, answering challenges
   as the page's script would, send a generated clip, wait for Done, find it
   in the catalogue; search it, edit it, comment on it, like it, sort the
@@ -397,9 +399,8 @@ std/media (fprisc 0.20.0) removed both. What is left, and what the port hit:
 
 ## Toolchains
 
-`fpr.toml` pins FP-RISC 0.23.0. 0.22.0 cannot build it: std/view's
-`uploadPieces` (uploads in pieces, up to 500 MB) is new in 0.23.0, as std/media's
-CC button and std/live's `serveRoutedStatus` (the 404 pages) were in 0.22.0,
+`fpr.toml` pins FP-RISC 0.23.0. The app uses 0.23.0's live frame readout and
+std/view's piece-size and upload message helpers. std/media's CC button and std/live's `serveRoutedStatus` (the 404 pages) were in 0.22.0,
 and std/ed25519 and std/signkey (the key accounts) were in 0.21.0 and std/live's
 routes and std/media in 0.20.0.
 

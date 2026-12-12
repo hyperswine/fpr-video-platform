@@ -18,6 +18,7 @@
 //   - Save the key file (on the list, under the notice) downloads it, naming the
 //     handle and the public key;
 //   - a file over the cap is refused, naming the cap;
+//   - switching files while a prior cancel or request is in flight keeps the new file;
 //   - a file that is not a video fails with ffprobe's reason;
 //   - the video: chosen, given a title, Publish; the page shows it queued or
 //     working, then done with a Watch it link to /watch/ID; the watch page and the
@@ -44,13 +45,74 @@ const text = (page) => page.evaluate(() => document.body.innerText);
 const waitText = (page, re, timeout) => page.waitForFunction((src) => new RegExp(src[0], src[1]).test(document.body.innerText), [re.source, re.flags], { timeout: timeout || 15000, polling: 50 })
   .catch(async () => { throw new Error(`the page never said ${re}; it says:\n${await text(page)}`); });
 
-async function open(browser, init) {
+async function open(browser, init, prepare) {
   const context = await browser.newContext({ viewport: { width: 1100, height: 900 }, acceptDownloads: true });
   if (init) await context.addInitScript(init);
+  if (prepare) await prepare(context);
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(`page error: ${e.message}`));
   return { context, page, errors };
+}
+
+// Delay two real server orders, without changing their contents or order.
+// This makes selection rollover deterministic even on a fast loopback link.
+function uploadDelay() {
+  let pending = null;
+  const configure = context => context.routeWebSocket('**/*', client => {
+    const server = client.connectToServer();
+    client.onMessage(raw => {
+      if (pending) {
+        let message;
+        try { message = JSON.parse(raw); } catch {}
+        const selection = typeof message?.arg === 'string' && /^(\d+):start:/.exec(message.arg);
+        if (selection) pending.selections.add(selection[1]);
+      }
+      server.send(raw);
+    });
+    server.onMessage(raw => {
+      let frame;
+      try { frame = JSON.parse(raw); } catch { client.send(raw); return; }
+      // Accept the old shape here too, so this fixture can fail against 0.23.
+      const order = typeof frame.detail === 'string' && /^(?:(\d+):)?(-1|0)$/.exec(frame.detail);
+      if (pending && order &&
+          (frame.emit === 'upload' || (frame.emit === 'vp-upload' && pending.selections.has(order[1])))) {
+        pending.orders.push({ offset: Number(order[2]), deliver: () => client.send(raw) });
+      } else {
+        client.send(raw);
+      }
+    });
+  });
+  return {
+    configure,
+    hold() { pending = { selections: new Set(), orders: [] }; },
+    async waitFor(index) {
+      const deadline = Date.now() + 10000;
+      while (pending.orders.length <= index && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.ok(pending.orders.length > index, 'upload order did not reach the delay fixture');
+      return pending.orders[index].offset;
+    },
+    release() {
+      const held = pending.orders;
+      pending = null;
+      for (const event of held) event.deliver();
+    },
+  };
+}
+
+async function checkReselection(page, delay, first, firstOffset, replacement) {
+  const picker = page.locator('input[type="file"]');
+  delay.hold();
+  await picker.setInputFiles(first);
+  assert.equal(await delay.waitFor(0), firstOffset);
+  // Give each replacement a unique name: a late notice for an earlier
+  // already-staged file cannot satisfy the assertion.
+  await picker.setInputFiles(replacement);
+  assert.equal(await delay.waitFor(1), 0);
+  delay.release();
+  await waitText(page, new RegExp(replacement.name.replace('.', '\\.') + ' \\(.*is here: give it a title'), 6000);
 }
 
 async function main() {
@@ -60,7 +122,8 @@ async function main() {
   const keyFile = `${process.env.TMPDIR || '/tmp'}/vp-upload-check-key-${Date.now()}.json`;
   let failed = false;
   try {
-    const { context, page, errors } = await open(browser);
+    const delay = uploadDelay();
+    const { context, page, errors } = await open(browser, null, delay.configure);
     await page.goto(`${base}/upload`);
     await waitText(page, /Sign in to upload videos\./);
     pass('/upload without an account says to sign in');
@@ -107,6 +170,15 @@ async function main() {
     await page.setInputFiles('input[type="file"]', big);
     await waitText(page, new RegExp(`the limit is [0-9,]+ bytes \\(${MAX_MB} MB\\)`));
     pass(`a file over the cap is refused: "${(await text(page)).match(/[^\n]*the limit is[^\n]*/)[0]}"`);
+
+    // A rejection for an empty file can be in flight when the user picks a
+    // valid replacement. The rejection must not clear the new File object.
+    const clip = fs.readFileSync(VIDEO_FILE);
+    const file = (name, buffer) => ({ name, mimeType: 'video/mp4', buffer });
+    await checkReselection(page, delay, file('empty.mp4', Buffer.alloc(0)), -1, file('after-empty.mp4', clip));
+    pass('a delayed empty-file rejection does not stop the replacement');
+    await checkReselection(page, delay, file('replaced.mp4', clip), 0, file('after-request.mp4', clip));
+    pass('a delayed piece request does not stop the replacement');
 
     // not a video
     const junk = `${process.env.TMPDIR || '/tmp'}/vp-upload-check-junk.mp4`;
