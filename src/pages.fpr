@@ -204,16 +204,16 @@ formCard kids = UI.vstack { UI.stack | fill = UI.Slim, pad = 0 } [
 # page has not told its key yet, or the key's challenge is being answered):
 # the header then holds its account links back, so they do not show signed
 # out and then change
-Chrome = Record { who : String, diag : Bool, panel : G.Node, searching : Bool, checking : Bool }.
+Chrome = Record { screenUrl : String, who : String, diag : Bool, panel : G.Node, searching : Bool, checking : Bool }.
 
 chrome : String -> Chrome .
-chrome who = { who = who, diag = False, panel = UI.none Unit, searching = False, checking = False }.
+chrome who = { screenUrl = "/", who = who, diag = False, panel = UI.none Unit, searching = False, checking = False }.
 
 # the page around `kids`: the forms' client state, the header, and the
 # diagnostics panel under the page when it is open
 frame : Chrome -> List G.Node -> G.Node .
 frame ch kids = UI.page look { UI.stack | gap = 0, pad = 0, fill = UI.Wide } [
-  UI.vstackWith { UI.stack | gap = 0 } (G.locals @Acct acct) [
+  UI.vstackWith { UI.stack | gap = 0 } (G.Att "data-screen" ch.screenUrl :: G.Att "data-diagnostics" (if ch.diag then "on" else "off") :: G.locals @Acct acct) [
     header ch,
     UI.vstackWith { UI.stack | gap = 5, pad = 5, vary = [UI.OnNarrow [UI.PadOf 3, UI.GapOf 4]] } [column]
       (if ch.diag then L.append kids [ch.panel] else kids)]].
@@ -234,7 +234,7 @@ header ch =
   UI.space Unit,
   UI.hstack { UI.stack | gap = 3, align = UI.Center } (L.append [
     UI.button { UI.btn | kind = (if ch.diag then UI.Primary else UI.Quiet) }
-      [G.send codec ToggleDiag, G.Att "aria-pressed" (if ch.diag then "true" else "false"),
+      [G.send codec ToggleDiag, G.Att "data-toggle-diagnostics" "", G.Att "aria-pressed" (if ch.diag then "true" else "false"),
        G.Att "title" "What the browser and the server do for each thing you do here"] "Diagnostics"] (
     if ch.checking then Nil
     else if who == "" then [
@@ -251,7 +251,7 @@ heading t = UI.label { UI.txt | size = UI.Title } t.
 
 # a thumbnail in a 16:9 box (letterboxed when it is not 16:9), the duration over its corner
 thumb entry big =
-  UI.layers UI.stack [G.utilities [G.AspectRatio 16 9, G.Overflow G.OverflowHidden, G.Radius (G.Px (if big then 12 else 8)),
+  UI.layers UI.stack [G.Att "data-photo" "", G.utilities [G.AspectRatio 16 9, G.Overflow G.OverflowHidden, G.Radius (G.Px (if big then 12 else 8)),
       G.Background (G.ThemeColour (G.NamedToken "bg-raised")), G.Width (G.Pct 100)]] [
     (if entry.thumb == "" then UI.none Unit
      else Media.image { Media.still | src = object entry.thumb, alt = "", fit = G.Contain } [G.utilities [G.Height (G.Pct 100)]]),

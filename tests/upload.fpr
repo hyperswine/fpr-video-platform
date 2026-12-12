@@ -295,8 +295,12 @@ main =
   (refused, _, b3) = until "signature was refused" 10000 b2;
   _ = sendFound c7 pubT;
   (_, _, b4) = until "\"emit\":\"signkey\"" 5000 b3;
+  # while the challenge is out the header holds its account links back: the
+  # page is drawn again, still showing the first refusal. Read past that
+  # frame, so the next wait is for the second refusal
+  (_, _, b4b) = until "signature was refused" 5000 b4;
   _ = sendSigned c7 pubT (Signer.signHex seed2 "anything");
-  (_, _, b5) = until "signature was refused" 10000 b4;
+  (_, _, b5) = until "signature was refused" 10000 b4b;
   _ = sendFound c7 pubT;
   (braked, _, _) = until "Too many refused signatures" 5000 b5;
   _ = ST.close c7;
