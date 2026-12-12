@@ -13,11 +13,11 @@ profile extbase.
 #     the markup), and the first frame of a connection is the first paint.
 #     With its size and the time the server took to render it. The readout
 #     is a dynamic slot the view fills in after rendering (`framePlaceholder`).
-#   (Not shown: the browser's own timing. std/live's runtime has a readout,
-#   the element with id "lv-wire", but its clock starts when the page sends
-#   and stops at the next SLOT patch, so after a route, whose frame is
-#   structural, it times an unrelated later frame. Timing every frame needs
-#   std/livejs to stop its clock at every frame.)
+#   - THE BROWSER: std/live's runtime writes into its readout (`LJ.wire`)
+#     each frame it applies: its kind, its size, and the time from the page's
+#     last send to the frame being applied, or "pushed by the server" (fprisc
+#     0.23.0; frames carry no acknowledgement, so a frame still in flight
+#     from an earlier send is credited to the later one).
 #   - THIS PAGE: the work the session's projection did for its page (sorting
 #     the list, matching the search, gathering a video's comments) and how
 #     long it took, timed where it runs (app.fpr's project).
@@ -36,6 +36,7 @@ Pages = use "pages".
 Live = use "std/live".
 UI = use "std/ui".
 G = use "std/view".
+LJ = use "std/livejs".
 Clock = use "std/clock".
 S = use "std/string".
 L = use "std/list".
@@ -229,6 +230,9 @@ panel sid steps work workUs =
     section "This frame (server)" [
       UI.text { UI.txt | size = UI.Caption } framePlaceholder,
       caption "What std/live sends this page for the change below: a slot patch carries only the dynamic values that changed; a structural patch splices the page's markup."],
+    section "The browser" [
+      UI.textWith { UI.txt | size = UI.Caption } [LJ.wire] "-",
+      caption "What std/live's runtime applied last, and how long after this page sent."],
     section "This page's work (server)" [UI.text { UI.txt | size = UI.Caption } "{work}, in {duration workUs}"],
     # the rows sit with no gap between them, so the unused ones take no room
     section "What happened, newest first" [UI.vstack { UI.stack | gap = 0 } (L.map stepRow rows)]].

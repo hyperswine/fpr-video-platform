@@ -397,9 +397,10 @@ std/media (fprisc 0.20.0) removed both. What is left, and what the port hit:
 
 ## Toolchains
 
-`fpr.toml` pins FP-RISC 0.22.0. 0.21.0 cannot build it: std/media's CC
-button and std/live's `serveRoutedStatus` (the 404 pages) are new in 0.22.0,
-as std/ed25519 and std/signkey (the key accounts) were in 0.21.0 and std/live's
+`fpr.toml` pins FP-RISC 0.23.0. 0.22.0 cannot build it: std/view's
+`uploadPieces` (uploads in pieces, up to 500 MB) is new in 0.23.0, as std/media's
+CC button and std/live's `serveRoutedStatus` (the 404 pages) were in 0.22.0,
+and std/ed25519 and std/signkey (the key accounts) were in 0.21.0 and std/live's
 routes and std/media in 0.20.0.
 
 ## Where it runs
