@@ -1,0 +1,179 @@
+profile extbase.
+# Feedback is local to the browser. A live frame may be a title, signing
+# response or an older navigation. Only a matching screen completes a visit.
+JS = use "std/javascript".
+
+rule selector body = selector + chr 123 + body + chr 125.
+
+css = strJoin "\n" [
+  rule "#vp-loading" "display:none;position:fixed;z-index:2147483646;pointer-events:none;top:14px;left:50%;transform:translateX(-50%);padding:9px 16px;border-radius:24px;background:#172032;color:#f5f8ff;border:1px solid #43526b;font:500 14px system-ui;box-shadow:0 4px 20px #0005",
+  rule "html[data-loading] #vp-loading" "display:flex;align-items:center;gap:9px",
+  rule "html[data-loading]::before" "content:'';position:fixed;inset:0 0 auto;height:3px;z-index:2147483647;background:linear-gradient(90deg,#477ab0,#92e4ff,#477ab0);background-size:200% 100%;animation:vp-sweep 1.1s linear infinite;pointer-events:none",
+  rule "[data-photo]" "position:relative;isolation:isolate",
+  rule "html[data-feedback] [data-photo]:has(img:not([data-ready]))::before" "content:'';position:absolute;inset:0;z-index:5;background:linear-gradient(105deg,#161e2a 30%,#29374a 48%,#161e2a 66%);background-size:250% 100%;animation:vp-sweep 1.6s ease-in-out infinite;pointer-events:none",
+  rule "#vp-loading::before,html[data-feedback] [data-photo]:has(img:not([data-ready]))::after" "content:'';width:16px;height:16px;border-radius:50%;border:2px solid #92cfff44;border-top-color:#97dbff;animation:vp-spin .8s linear infinite",
+  rule "html[data-feedback] [data-photo]:has(img:not([data-ready]))::after" "position:absolute;inset:0;margin:auto;z-index:6;pointer-events:none",
+  rule "html[data-feedback] [data-photo]:has(img[data-ready=error])::after" "content:'Image failed to load';position:absolute;inset:0;display:grid;place-items:center;background:#171f2d;color:#ffd2c7;font:500 14px system-ui;z-index:7;border:none;width:auto;height:auto;border-radius:0;animation:none;pointer-events:none",
+  rule "html[data-feedback] [data-diagnostics=on] [data-photo]:has(img:not([data-ready]))::before" "content:attr(data-detail);display:grid;place-items:center;padding-top:56px;color:#eef6ff;font:500 12px system-ui;text-align:center;box-sizing:border-box",
+  rule "[data-media-screen][data-wait]::before" "content:'';position:absolute;inset:0;pointer-events:none;background:linear-gradient(110deg,#08142a44 30%,#8fbdf044 50%,#08142a44 70%);background-size:250% 100%;animation:vp-sweep 1.5s ease-in-out infinite",
+  rule "[data-diagnostics=on] [data-media-screen][data-wait]::after" "content:attr(data-detail);position:absolute;top:8px;left:8px;max-width:90%;padding:5px 9px;color:white;background:#0a142add;border-radius:6px;pointer-events:none;font:500 12px system-ui",
+  rule "@keyframes vp-sweep" (rule "from" "background-position:100% 0" + rule "to" "background-position:-100% 0"),
+  rule "@keyframes vp-spin" (rule "to" "transform:rotate(360deg)"),
+  rule "@media (prefers-reduced-motion:reduce)" (rule "html[data-loading]::before,#vp-loading::before,[data-photo]::before,[data-photo]::after,[data-media-screen]::before" "animation:none!important")].
+
+n x = JS.Name x.
+t x = JS.Text x.
+f obj key = JS.Field obj key.
+run name args = JS.Do (JS.Call (n name) args).
+m obj method args = JS.Call (f obj method) args.
+listen name body = JS.Do (m (n "document") "addEventListener" [t name, JS.Function ["e"] body, JS.Boolean True]).
+attr obj name = m obj "getAttribute" [t name].
+
+script u = JS.program [JS.Strict, JS.Do (JS.Call (JS.Function Nil [
+  JS.Const "doc" (f (n "document") "documentElement"),
+  JS.Do (m (n "doc") "setAttribute" [t "data-feedback",t ""]),
+  JS.Const "notice" (m (n "document") "createElement" [t "div"]),
+  JS.Assign (f (n "notice") "id") (t "vp-loading"),
+  JS.Do (m (n "notice") "setAttribute" [t "role", t "status"]),
+  JS.Do (m (f (n "document") "body") "appendChild" [n "notice"]),
+  JS.Let "timer" JS.Null,
+  JS.Let "target" JS.Null,
+  JS.Let "started" (JS.Number 0),
+  JS.Let "labelText" (t ""),
+  JS.Define "elapsed" ["since"] [
+    JS.Return (JS.Binary JS.Add (m (JS.Binary JS.Divide (JS.Binary JS.Subtract (m (n "performance") "now" Nil) (n "since")) (JS.Number 1000)) "toFixed" [JS.Number 1]) (t " s"))],
+  JS.Define "details" Nil [
+    JS.Const "diagnostics" (m (n "document") "querySelector" [t "[data-diagnostics=on]"]),
+    JS.If (JS.Unary JS.Not (n "diagnostics")) [JS.ReturnVoid] Nil,
+    JS.If (JS.Binary JS.And (n "target") (JS.Binary JS.Less (JS.Binary JS.Subtract (m (n "performance") "now" Nil) (n "started")) (JS.Number 15000))) [
+      JS.Assign (f (n "notice") "textContent") (JS.Binary JS.Add (JS.Binary JS.Add (n "labelText") (t " Server response · ")) (JS.Call (n "elapsed") [n "started"]))] Nil,
+    JS.ForOf "img" (m (n "diagnostics") "querySelectorAll" [t "[data-photo] img:not([data-ready])"]) [
+      JS.Const "box" (m (n "img") "closest" [t "[data-photo]"]),
+      JS.Do (m (n "box") "setAttribute" [t "data-detail", JS.Binary JS.Add
+        (JS.Choose (JS.Binary JS.Equal (f (n "img") "loading") (t "lazy")) (t "Thumbnail · ") (t "Image · "))
+        (JS.Call (n "elapsed") [JS.Binary JS.Or (f (n "img") "_waitingSince") (m (n "performance") "now" Nil)])])],
+    JS.Const "player" (m (n "diagnostics") "querySelector" [t "[data-media-screen][data-wait]"]),
+    JS.If (n "player") [
+      JS.Do (m (n "player") "setAttribute" [t "data-detail",m (JS.Array [
+        attr (n "player") "data-wait", JS.Call (n "elapsed") [f (n "player") "_since"],
+        JS.Binary JS.Add (JS.Binary JS.Or (f (n "player") "_buffer") (JS.Number 0)) (t " ms buffered")]) "join" [t " · "]])] Nil,
+    JS.ReturnVoid],
+  JS.Do (JS.Call (n "setInterval") [n "details", JS.Number 500]),
+  JS.Define "finish" Nil [
+    run "clearTimeout" [n "timer"],
+    JS.Assign (n "target") JS.Null,
+    JS.Do (m (n "doc") "removeAttribute" [t "data-loading"]),
+    JS.Assign (f (n "notice") "textContent") (t "")],
+  JS.Define "start" ["path","label"] [
+    run "finish" Nil,
+    JS.Assign (n "target") (n "path"),
+    JS.Assign (n "started") (m (n "performance") "now" Nil),
+    JS.Assign (n "labelText") (n "label"),
+    JS.Do (m (n "doc") "setAttribute" [t "data-loading", t ""]),
+    JS.Assign (f (n "notice") "textContent") (n "label"),
+    run "details" Nil,
+    JS.Assign (n "timer") (JS.Call (n "setTimeout") [JS.Function Nil [
+      JS.Assign (f (n "notice") "textContent") (t "Still waiting. Try refreshing."),
+      JS.Assign (n "timer") (JS.Call (n "setTimeout") [n "finish", JS.Number 6000])], JS.Number 15000])],
+  JS.Define "visit" ["dest"] [
+    JS.Const "path" (JS.Binary JS.Add (f (n "dest") "pathname") (f (n "dest") "search")),
+    JS.Const "screen" (m (n "document") "querySelector" [t "[data-screen]"]),
+    JS.If (JS.Binary JS.And (n "screen") (JS.Binary JS.Equal (attr (n "screen") "data-screen") (n "path")))
+      [run "finish" Nil] [run "start" [n "path",t "Loading…"]]],
+  # First paint may precede the socket. Remember only a Diagnostics toggle
+  # across connection setup. Never replay uploads, edits or destructive actions.
+  JS.Let "connected" (JS.Boolean False),
+  JS.Let "togglePending" (JS.Boolean False),
+  JS.Define "connecting" Nil [
+    JS.If (JS.Binary JS.And (JS.Unary JS.Not (n "connected")) (JS.Unary JS.Not (n "target")))
+      [run "start" [t "connect",t "Connecting…"]] Nil],
+  JS.Do (JS.Call (n "setTimeout") [n "connecting",JS.Number 350]),
+  listen "live:connected" [
+    JS.Assign (n "connected") (JS.Boolean True),
+    JS.If (JS.Binary JS.Equal (n "target") (t "connect")) [run "finish" Nil] Nil,
+    JS.If (n "togglePending") [
+      JS.Assign (n "togglePending") (JS.Boolean False),
+      JS.Const "button" (m (n "document") "querySelector" [t "[data-toggle-diagnostics]"]),
+      JS.If (n "button") [JS.Do (m (n "button") "click" Nil)] Nil] Nil],
+  listen "click" [
+    JS.If (m (JS.Array [f (n "e") "defaultPrevented", f (n "e") "button", f (n "e") "ctrlKey", f (n "e") "shiftKey", f (n "e") "metaKey", f (n "e") "altKey"]) "some" [n "Boolean"]) [JS.ReturnVoid] Nil,
+    JS.Const "el" (f (n "e") "target"),
+    JS.If (JS.Unary JS.Not (JS.OptionalField (n "el") "closest")) [JS.ReturnVoid] Nil,
+    JS.If (JS.Binary JS.And (JS.Unary JS.Not (n "connected")) (m (n "el") "closest" [t "[data-click]"])) [
+      JS.Do (m (n "e") "stopImmediatePropagation" Nil),
+      JS.If (m (n "el") "closest" [t "[data-toggle-diagnostics]"])
+        [JS.Assign (n "togglePending") (JS.Unary JS.Not (n "togglePending")), run "start" [t "connect",t "Connecting…"]]
+        [run "start" [t "connect",t "Connecting… Try again when connected."]],
+      JS.ReturnVoid] Nil,
+    JS.Const "a" (m (n "el") "closest" [t "a[href]:not([download]):not([target])"]),
+    JS.If (JS.Binary JS.And (n "a") (JS.Binary JS.Equal (f (n "a") "origin") (f (n "location") "origin")))
+      [run "visit" [n "a"]] Nil,
+    JS.If (m (n "el") "closest" [t "[data-search-action]"]) [run "start" [t "search",t "Searching…"]] Nil],
+  listen "keydown" [
+    JS.If (JS.Binary JS.And (JS.Binary JS.Equal (f (n "e") "key") (t "Enter")) (JS.Binary JS.Equal (f (f (n "e") "target") "type") (t "search")))
+      [run "start" [t "search",t "Searching…"]] Nil],
+  JS.Do (m (n "window") "addEventListener" [t "popstate", JS.Function Nil [run "visit" [n "location"]]]),
+  JS.Do (m (n "window") "addEventListener" [t "pageshow", n "finish"]),
+  listen "live:disconnected" [JS.Assign (n "connected") (JS.Boolean False), run "start" [t "connect", t "Reconnecting…"]],
+  listen "live:frame" [
+    JS.Const "screen" (m (n "document") "querySelector" [t "[data-screen]"]),
+    JS.If (JS.Binary JS.And (n "screen") (JS.Binary JS.Equal (attr (n "screen") "data-screen") (JS.Choose (JS.Binary JS.Equal (n "target") (t "search")) (JS.Binary JS.Add (f (n "location") "pathname") (f (n "location") "search")) (n "target")))) [run "finish" Nil] Nil],
+
+  # The player owns its controls, error panel and retry. This layer is purely
+  # visual and never intercepts a click or starts or pauses media.
+  JS.Define "waitForMedia" ["box","phase"] [
+    JS.If (JS.Binary JS.Equal (attr (n "box") "data-wait") (n "phase")) [JS.ReturnVoid] Nil,
+    JS.If (n "phase") [
+      JS.Assign (f (n "box") "_since") (m (n "performance") "now" Nil),
+      JS.Do (m (n "box") "setAttribute" [t "data-wait",n "phase"]),
+      run "details" Nil]
+      [JS.Do (m (n "box") "removeAttribute" [t "data-wait"]) ]],
+  JS.Define "poster" Nil [
+    JS.Const "video" (m (n "document") "querySelector" [t "video[data-media]"]),
+    JS.If (JS.Unary JS.Not (n "video")) [JS.ReturnVoid] Nil,
+    JS.Const "box" (m (n "video") "closest" [t "[data-media-screen]"]),
+    JS.If (JS.Binary JS.Or (JS.Unary JS.Not (n "box")) (JS.Binary JS.Equal (f (n "box") "_video") (n "video"))) [JS.ReturnVoid] Nil,
+    JS.Assign (f (n "box") "_video") (n "video"),
+    JS.If (JS.Unary JS.Not (f (n "video") "poster")) [JS.ReturnVoid] Nil,
+    JS.Const "cover" (JS.New (n "Image") Nil),
+    JS.Const "done" (JS.Function Nil [
+      JS.If (JS.Binary JS.And (JS.Binary JS.Equal (f (n "box") "_video") (n "video")) (JS.Binary JS.Equal (attr (n "box") "data-wait") (t "Poster"))) [run "waitForMedia" [n "box",JS.Null]] Nil]),
+    JS.Assign (f (n "cover") "onload") (n "done"),
+    JS.Assign (f (n "cover") "onerror") (n "done"),
+    run "waitForMedia" [n "box",t "Poster"],
+    JS.Assign (f (n "cover") "src") (f (n "video") "poster")],
+  listen "live:locals" [
+    JS.Const "state" (f (f (n "e") "detail") "player_state"),
+    JS.If (JS.Unary JS.Not (n "state")) [JS.ReturnVoid] Nil,
+    JS.Const "box" (m (n "document") "querySelector" [t "[data-media-screen]"]),
+    JS.If (JS.Unary JS.Not (n "box")) [JS.ReturnVoid] Nil,
+    JS.If (JS.Binary JS.And (JS.Binary JS.Equal (n "state") (t "Idle")) (JS.Binary JS.Equal (attr (n "box") "data-wait") (t "Poster"))) [JS.ReturnVoid] Nil,
+    JS.Assign (f (n "box") "_buffer") (f (f (n "e") "detail") "player_buffered"),
+    JS.Const "waiting" (m (JS.Array [t "LoadingManifest",t "Buffering",t "Stalled",t "Seeking"]) "includes" [n "state"]),
+    run "waitForMedia" [n "box",JS.Choose (n "waiting") (n "state") JS.Null]],
+  listen "live:built" [run "poster" Nil],
+  run "poster" Nil,
+
+  # Cache hits may finish before the listener runs. Recheck only when images
+  # enter the DOM or change source, including locally swapped quick views.
+  JS.Define "checkImage" ["img"] [
+    JS.If (JS.Unary JS.Not (JS.Binary JS.InstanceOf (n "img") (n "HTMLImageElement"))) [JS.ReturnVoid] Nil,
+    JS.If (JS.Binary JS.NotEqual (f (n "img") "_lastSource") (f (n "img") "src")) [
+      JS.Assign (f (n "img") "_lastSource") (f (n "img") "src"),
+      JS.Assign (f (n "img") "_waitingSince") (m (n "performance") "now" Nil)] Nil,
+    JS.If (f (n "img") "complete")
+      [JS.Do (m (n "img") "setAttribute" [t "data-ready", JS.Choose (f (n "img") "naturalWidth") (t "ok") (t "error")])]
+      [JS.Do (m (n "img") "removeAttribute" [t "data-ready"])]],
+  listen "load" [run "checkImage" [f (n "e") "target"]],
+  listen "error" [run "checkImage" [f (n "e") "target"]],
+  JS.Define "scan" ["changes"] [
+    JS.ForOf "change" (n "changes") [
+      JS.If (f (n "change") "attributeName") [run "checkImage" [f (n "change") "target"]] Nil,
+      JS.ForOf "node" (f (n "change") "addedNodes") [
+        JS.If (JS.Binary JS.InstanceOf (n "node") (n "Element")) [
+          run "checkImage" [n "node"],
+          JS.ForOf "img" (m (n "node") "querySelectorAll" [t "img"]) [run "checkImage" [n "img"]]] Nil]]],
+  JS.Do (m (JS.New (n "MutationObserver") [n "scan"]) "observe" [f (n "document") "body",
+    JS.Object [("childList", JS.Boolean True), ("subtree", JS.Boolean True), ("attributeFilter", JS.Array [t "src"])]]),
+  JS.ForOf "img" (m (n "document") "querySelectorAll" [t "[data-photo] img"]) [run "checkImage" [n "img"]],
+  listen "live:built" [JS.ForOf "img" (m (n "document") "querySelectorAll" [t "[data-photo] img:not([data-ready])"]) [run "checkImage" [n "img"]]]]) Nil)].
