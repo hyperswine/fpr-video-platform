@@ -1,0 +1,45 @@
+profile extbase.
+# The register reserves a piece before running the append. Model the
+# interval while the worker is pending without relying on disk timing.
+App = use "../src/app".
+Live = use "std/live".
+UploadWire = use "../src/upload".
+Test = use "std/test".
+L = use "std/list".
+
+main =
+  cfg = { root = "unused-by-this-test", maxUpload = 100 };
+  sid = 1;
+  initial = { sessions = [(sid, { App.fresh | user = "test" })], nextKey = 10 };
+
+  (first, _) = App.picked cfg sid "1:start:4:first.mp4" initial;
+  (writing, append) = App.picked cfg sid "1:piece:0:YWI=" first;
+  (stillWriting, duplicate) = App.picked cfg sid "1:piece:0:YWI=" writing;
+  (_, premature) = App.picked cfg sid "1:piece:2:Y2Q=" writing;
+  reserved = App.seenOf sid stillWriting;
+
+  (replacement, cleanupWhileWriting) = App.picked cfg sid "2:start:2:second.mp4" stillWriting;
+  (_, stalePiece) = App.picked cfg sid "1:piece:0:YWI=" replacement;
+  (_, staleBegin) = App.picked cfg sid "1:start:4:first.mp4" replacement;
+  (_, staleError) = App.picked cfg sid "1:read-error" replacement;
+  (afterOldWrite, cleanupAfterWrite) = App.pieceKept cfg sid 10 0 2 "" replacement;
+  (newWriting, newAppend) = App.picked cfg sid "2:piece:0:ZWY=" afterOldWrite;
+  (notStagedYet, wrongAck) = App.pieceKept cfg sid 11 1 1 "" newWriting;
+  (finished, _) = App.pieceKept cfg sid 11 0 2 "" notStagedYet;
+  staged = App.seenOf sid finished;
+
+  Test.run [
+    Test.equal "accept one append" 1 (L.length append),
+    Test.that "reserve its offset before dispatch" (reserved.recvBusy and reserved.recvGot == 0),
+    Test.equal "do not schedule a second append at the reserved offset" 0 (L.length duplicate),
+    Test.equal "do not write ahead of the acknowledged offset" 0 (L.length premature),
+    Test.that "while the old write is pending, only ask for the new file" (case cleanupWhileWriting of
+        [Live.Emit to event detail] -> to == sid and event == UploadWire.eventName and detail == "2:0"
+      | _ -> False),
+    Test.equal "ignore a piece from an older selection" 0 (L.length stalePiece),
+    Test.equal "ignore a repeated start from an older selection" 0 (L.length staleBegin),
+    Test.equal "ignore a read error from an older selection" 0 (L.length staleError),
+    Test.that "the old worker cleans up after itself" (case cleanupAfterWrite of [Live.Run _] -> True | _ -> False),
+    Test.equal "the old worker does not prevent the replacement's append" 1 (L.length newAppend),
+    Test.equal "do not accept the wrong acknowledgement offset" 0 (L.length wrongAck),
+    Test.equal "the replacement is staged only after its own write" (11, "second.mp4") (staged.staged, staged.stagedName)].
