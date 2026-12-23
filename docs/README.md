@@ -20,3 +20,4 @@ when it changes.
 - [Sign-up, content search and transcripts](2026-12-11-SIGN-UP-SEARCH-AND-TRANSCRIPTS.md) — `/register` with its brakes, descriptions, tags, editing and retiring, search, whisper.cpp transcripts and the transcript panel, the new look, thumbnails and page weight; what of the draft is built and what is not.
 - [Key accounts](2026-12-11-KEY-ACCOUNTS.md) — accounts as `name#tag` from an Ed25519 key the browser makes and keeps; sign-in by signing a challenge; the key file; the brake; what was removed.
 - [Comments, likes, sorting, pages and captions](2026-12-11-COMMENTS-LIKES-SORTING-CAPTIONS.md) — sign-in lands on the list; comments, likes and lasting plays in `ROOT/social.jsonl`; the list sorted (new, top, comments, likes) and paged; the CC button, moved into std/media.
+- [Anonymous video sharing](2026-12-12-ANONYMOUS-SHARING.md) covers the intent, implementation considerations and open decisions for temporary guest clips.
