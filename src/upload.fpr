@@ -29,8 +29,9 @@ decode wire =
         payload = S.dropLeft (colon + 1) wire;
         Ok (selection, if payload == "read-error" then G.UpBad "the browser could not read the selected file" else G.upload payload).
 
-ask : Int -> Int -> Int -> Live.Cmd m .
-ask sid selection at = Live.Emit sid eventName "{selection}:{at}".
+# "ask" itself is a prelude name since typed actors
+askPiece : Int -> Int -> Int -> Live.Cmd m .
+askPiece sid selection at = Live.Emit sid eventName "{selection}:{at}".
 
 name x = JS.Name x.
 text x = JS.Text x.

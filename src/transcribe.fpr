@@ -112,7 +112,7 @@ speech : List Vtt.Cue -> Bool .
 speech cues =
   kept = L.filter (fn c -> not (L.member (S.join " " (Search.words c.text)) filler)) cues;
   words = L.sum (L.map (fn c -> L.length (Search.words c.text)) kept);
-  bytes = L.sum (L.map (fn c -> strlen (S.trim c.text)) kept);
+  bytes = L.sum (L.map (fn c -> String.len (S.trim c.text)) kept);
   words >= 4 or bytes >= 24.
 
 filler : List String .

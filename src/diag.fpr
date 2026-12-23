@@ -55,10 +55,10 @@ framePlaceholder = "~vp-frame~".
 # where it was cut
 short : Int -> String -> String .
 short n t =
-  if strlen t <= n then t
+  if String.len t <= n then t
   else
-    cut = L.fold (fn at k -> if at == k + 1 and charAt t k >= 128 and charAt t k < 192 then k else at) n (L.reverse (L.range 0 (n - 1)));
-    "{substr t 0 cut}...".
+    cut = L.fold (fn at k -> if at == k + 1 and String.at t k >= 128 and String.at t k < 192 then k else at) n (L.reverse (L.range 0 (n - 1)));
+    "{String.sub t 0 cut}...".
 
 # microseconds, in words: "840 µs", "3.2 ms"
 duration : Int -> String .
@@ -123,7 +123,7 @@ whatOf msg before after = case msg of
         Err why -> "the file picker sent something unexpected: {short 60 why}"
       | Ok (selection, event) -> (case event of
           G.UpStart name size -> "file {selection} chosen: {short 40 name}, {bytes size}; one piece at a time, when asked"
-        | G.UpPiece at b64 -> "file {selection}, piece at byte {at} ({bytes (strlen b64)} as base64)"
+        | G.UpPiece at b64 -> "file {selection}, piece at byte {at} ({bytes (String.len b64)} as base64)"
         | G.UpTooLarge _ size -> "file {selection} refused by the page before sending: {bytes size}"
         | G.UpBad why -> "file {selection}: {short 60 why}"))
   | Pages.Upload title _ -> O.Some ("page", "Publish \"{short 40 title}\"")
@@ -134,7 +134,7 @@ whatOf msg before after = case msg of
   | Pages.Retire id -> O.Some ("page", "Retire {id}")
   | Pages.ConfirmRetire id -> O.Some ("page", "Retire it: {id}")
   | Pages.CancelRetire -> O.Some ("page", "Keep it")
-  | Pages.Comment id text -> O.Some ("page", "Comment on {id} ({bytes (strlen text)})")
+  | Pages.Comment id text -> O.Some ("page", "Comment on {id} ({bytes (String.len text)})")
   | Pages.Uncomment id key -> O.Some ("page", "Delete comment {key} on {id}")
   | Pages.MoreComments -> O.Some ("page", "Show more comments")
   | Pages.Like id -> O.Some ("page", "the like button on {id}")
@@ -156,8 +156,10 @@ cmdText c = case c of
       else if channel == "upload" then "asked the page for a piece of its file"
       else "sent the page a {channel} event")
   | Live.Run _ -> "started work off the turn; its answer comes back as a message"
+  | Live.Latest key _ _ -> "started work off the turn for {key}, in place of any still running for it"
+  | Live.Cancel key -> "stopped the work running for {key}"
   | Live.After ms _ -> "will hand itself a message in {ms} ms"
-  | Live.WriteFile _ text _ -> "writing a file off the turn ({bytes (strlen text)})"
+  | Live.WriteFile _ text _ -> "writing a file off the turn ({bytes (String.len text)})"
   | Live.Append _ _ _ -> "appending to a journal"
   | Live.Put _ _ _ _ -> "writing the session store"
   | Live.Now _ -> "reading the clock"
@@ -180,7 +182,7 @@ didOf before after cmds =
 # ---- the frame ----------------------------------------------------------------------------
 
 total : List String -> Int .
-total xs = L.fold (fn n x -> n + strlen x) 0 xs.
+total xs = L.fold (fn n x -> n + String.len x) 0 xs.
 
 # this frame in words, from the last frame's (statics, dynamics) and this
 # one's: the frame is built with std/live's own functions, as its writer
@@ -195,12 +197,12 @@ frameText s1 d1 s2 d2 us =
   else if s1 == s2 then
     changes = Live.delta d1 d2 0 Nil;
     frame = strJoin "" ["\{\"d\":\{", S.join "," changes, "}}"];
-    "slot patch: {L.length changes - 1} of {L.length d2} dynamic slots changed besides this line, {bytes (strlen frame)} on the wire; {rendered}"
+    "slot patch: {L.length changes - 1} of {L.length d2} dynamic slots changed besides this line, {bytes (String.len frame)} on the wire; {rendered}"
   else
     frame = Live.structural 3 s1 d1 s2 d2;
     (if S.startsWith "\{\"p\":3" frame then
-       "structural patch: the page's markup changed and std/live splices it: {bytes (strlen frame)} on the wire for a page of {bytes size}; {rendered}"
-     else "whole page: the markup changed too much to splice, so std/live sends it all again: {bytes (strlen frame)} on the wire; {rendered}").
+       "structural patch: the page's markup changed and std/live splices it: {bytes (String.len frame)} on the wire for a page of {bytes size}; {rendered}"
+     else "whole page: the markup changed too much to splice, so std/live sends it all again: {bytes (String.len frame)} on the wire; {rendered}").
 
 # ---- the panel ----------------------------------------------------------------------------
 

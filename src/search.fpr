@@ -42,10 +42,10 @@ lower c = if c >= 65 and c <= 90 then c + 32 else c.
 # the words of a text, lower-cased, in order (repeats kept)
 words : String -> List String .
 words t =
-  n = strlen t;
+  n = String.len t;
   final = L.fold (fn acc i -> case acc of (cur, out) ->
-      c = charAt t i;
-      if wordByte c then (chr (lower c) :: cur, out)
+      c = String.at t i;
+      if wordByte c then (String.fromCode (lower c) :: cur, out)
       else (Nil, (if cur == Nil then out else strJoin "" (L.reverse cur) :: out))) (Nil, Nil) (L.range 0 (n - 1));
   case final of (cur, out) -> L.reverse (if cur == Nil then out else strJoin "" (L.reverse cur) :: out).
 
@@ -138,14 +138,14 @@ find query docs notes =
 # the byte offset of the first word of `t` that is q (or starts with it); -1 when none
 offsetOf : String -> String -> Bool -> Int .
 offsetOf t q prefix =
-  n = strlen t;
+  n = String.len t;
   found = L.fold (fn acc i -> case acc of (hit, start) ->
       if hit >= 0 then acc
       else
-        c = if i < n then charAt t i else 32;
+        c = if i < n then String.at t i else 32;
         if i < n and wordByte c then (hit, (if start < 0 then i else start))
         else if start >= 0 then
-          w = strJoin "" (L.map (fn k -> chr (lower (charAt t k))) (L.range start (i - 1)));
+          w = strJoin "" (L.map (fn k -> String.fromCode (lower (String.at t k))) (L.range start (i - 1)));
           (if w == q or (prefix and S.startsWith q w) then (start, 0 - 1) else (hit, 0 - 1))
         else (hit, start)) (0 - 1, 0 - 1) (L.range 0 n);
   case found of (hit, _) -> hit.
@@ -157,22 +157,22 @@ around : String -> String -> Bool -> String .
 around t q prefix =
   span = 180;
   at = offsetOf t q prefix;
-  n = strlen t;
+  n = String.len t;
   if n <= span then S.trim t
   else
     from0 = if at < 60 then 0 else at - 60;
     from = startOfWord t from0;
     to = endOfWord t (if from + span > n then n else from + span);
-    piece = S.trim (substr t from (to - from));
+    piece = S.trim (String.sub t from (to - from));
     strJoin "" [(if from > 0 then "..." else ""), piece, (if to < n then "..." else "")].
 
 # back to the start of the word that `i` is in (or i itself at a word's start)
 startOfWord : String -> Int -> Int .
 startOfWord t i = if i <= 0 then 0 else
-  L.fold (fn acc k -> if acc == k + 1 and wordByte (charAt t k) then k else acc) i (L.reverse (L.range 0 (i - 1))).
+  L.fold (fn acc k -> if acc == k + 1 and wordByte (String.at t k) then k else acc) i (L.reverse (L.range 0 (i - 1))).
 
 # forward to the end of the word that `i` is in
 endOfWord : String -> Int -> Int .
 endOfWord t i =
-  n = strlen t;
-  L.fold (fn acc k -> if acc == k and k < n and wordByte (charAt t k) then k + 1 else acc) i (L.range i (n - 1)).
+  n = String.len t;
+  L.fold (fn acc k -> if acc == k and k < n and wordByte (String.at t k) then k + 1 else acc) i (L.range i (n - 1)).

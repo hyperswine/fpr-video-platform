@@ -96,7 +96,7 @@ decodeFile from out = case F.readText from of
   | Ok text0 ->
       text = S.trim text0;
       piece = 3145728;
-      n = strlen text;
+      n = String.len text;
       if band n 3 != 0 then Err "the upload is not base64: its length is not a multiple of four"
       else case F.open out "w" of
         Err why -> Err "cannot write {out}: {why}"
@@ -107,7 +107,7 @@ decodeFile from out = case F.readText from of
                 if at >= n then (False, acc)
                 else
                   len = if n - at < piece then n - at else piece;
-                  (case E.fromBase64 (substr text at len) of
+                  (case E.fromBase64 (String.sub text at len) of
                       Err why -> (False, (at, Err "the upload is not base64: {why}"))
                     | Ok bytes -> (case ST.write bytes st of
                         Err why -> (False, (at, Err "cannot write {out}: {why}"))
@@ -126,7 +126,7 @@ number name doc = case J.get name doc of Ok (J.JNum n) -> n | _ -> 0.
 # "47.083333" -> 47083 (ms), in integers from the decimal text
 millis : String -> Int .
 millis t = case S.split "." (S.trim t) of
-    [whole, frac] -> whole' whole * 1000 + whole' (S.left 3 (strcat frac "000"))
+    [whole, frac] -> whole' whole * 1000 + whole' (S.left 3 (String.cat frac "000"))
   | [whole] -> whole' whole * 1000
   | _ -> 0.
 
@@ -166,7 +166,7 @@ sourceOf json = case J.parse json of
 
 probe : Job -> String -> Result Source String .
 probe job path = case runTool job.limitMs [job.ffprobe, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path] of
-    Err why -> Err "not a video file ffprobe can read ({S.replace (strcat path ": ") "" why})"
+    Err why -> Err "not a video file ffprobe can read ({S.replace (String.cat path ": ") "" why})"
   | Ok out -> sourceOf out.
 
 # ---- the ladder ---------------------------------------------------------------------------
@@ -371,7 +371,7 @@ publish job store work src rungs =
       path = Catalogue.pointerPath job.root job.id;
       next (case F.create (P.join job.root "videos") of Ok _ -> Ok Unit | Err why -> Err "cannot create {job.root}/videos: {why}") (fn _ ->
       if F.exists path then Err "a video called {job.id} appeared while this one was being made"
-      else next (case F.writeText "{path}.part" (strcat (J.pretty pointer) "\n") of Ok _ -> Ok Unit | Err why -> Err "cannot write {path}: {why}") (fn _ ->
+      else next (case F.writeText "{path}.part" (String.cat (J.pretty pointer) "\n") of Ok _ -> Ok Unit | Err why -> Err "cannot write {path}: {why}") (fn _ ->
       case F.rename "{path}.part" path of Ok _ -> Ok job.id | Err why -> Err "cannot rename {path}: {why}")))))))))))).
 
 # the work, without the status file's last line
@@ -414,20 +414,20 @@ run job =
 slug : String -> String .
 slug title =
   pieces = L.map (fn i ->
-      c = charAt title i;
-      if (c >= 97 and c <= 122) or (c >= 48 and c <= 57) then chr c
-      else if c >= 65 and c <= 90 then chr (c + 32)
-      else "-") (L.range 0 (strlen title - 1));
-  collapsed = L.fold (fn acc p -> if p == "-" and S.endsWith "-" acc then acc else strcat acc p) "" pieces;
+      c = String.at title i;
+      if (c >= 97 and c <= 122) or (c >= 48 and c <= 57) then String.fromCode c
+      else if c >= 65 and c <= 90 then String.fromCode (c + 32)
+      else "-") (L.range 0 (String.len title - 1));
+  collapsed = L.fold (fn acc p -> if p == "-" and S.endsWith "-" acc then acc else String.cat acc p) "" pieces;
   trimmed = trimDashes (S.left 240 (trimDashes collapsed));
   if trimmed == "" then "video" else trimmed.
 
 trimDashes : String -> String .
 trimDashes s =
-  a = L.fold (fn acc i -> if acc == i and charAt s i == 45 then i + 1 else acc) 0 (L.range 0 (strlen s - 1));
+  a = L.fold (fn acc i -> if acc == i and String.at s i == 45 then i + 1 else acc) 0 (L.range 0 (String.len s - 1));
   rest = S.dropLeft a s;
-  b = L.fold (fn acc i -> if acc == i and charAt rest (strlen rest - 1 - i) == 45 then i + 1 else acc) 0 (L.range 0 (strlen rest - 1));
-  S.left (strlen rest - b) rest.
+  b = L.fold (fn acc i -> if acc == i and String.at rest (String.len rest - 1 - i) == 45 then i + 1 else acc) 0 (L.range 0 (String.len rest - 1));
+  S.left (String.len rest - b) rest.
 
 # the slug, or the slug with "-2", "-3", ... when `taken` says it is in use
 uniqueId : (String -> Bool) -> String -> String .
@@ -448,6 +448,6 @@ tagsOf : String -> Result (List String) String .
 tagsOf typed =
   tags = L.unique (Search.words typed);
   if L.length tags > 12 then Err "At most 12 tags: there are {L.length tags}."
-  else case L.find (fn t -> strlen t > 32) tags of
+  else case L.find (fn t -> String.len t > 32) tags of
     O.Some t -> Err "A tag is at most 32 characters: \"{t}\" is longer."
   | O.None -> Ok tags.

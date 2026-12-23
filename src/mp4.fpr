@@ -33,7 +33,7 @@ children b from to =
         else if at + 8 > to then (False, (at, Err "a box header is cut off at byte {at}"))
         else
           size32 = u32 b at;
-          kind = substr b (at + 4) 4;
+          kind = String.sub b (at + 4) 4;
           header = if size32 == 1 then 16 else 8;
           size = if size32 == 1 then (if at + 16 > to then 0 else u32 b (at + 8) * 4294967296 + u32 b (at + 12))
             else if size32 == 0 then to - at else size32;
@@ -53,7 +53,7 @@ child kind b from to = case children b from to of
 descend : String -> List String -> Result (Int, Int) String .
 descend b path = L.fold (fn acc kind -> case acc of
     Err e -> Err e
-  | Ok (s, e) -> child kind b s e) (Ok (0, strlen b)) path.
+  | Ok (s, e) -> child kind b s e) (Ok (0, String.len b)) path.
 
 hex2 : Int -> String .
 hex2 n = E.hexInt 2 n.

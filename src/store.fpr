@@ -52,10 +52,10 @@ isHexDigit c = (c >= 48 and c <= 57) or (c >= 97 and c <= 102).
 
 # a SHA-256 as this store spells it: exactly 64 lower-case hex digits
 validHash : String -> Bool .
-validHash h = strlen h == 64 and S.allChars isHexDigit h.
+validHash h = String.len h == 64 and S.allChars isHexDigit h.
 
 objectPath : Store -> String -> String .
-objectPath s h = P.join (P.join (P.join (root s) "objects") (substr h 0 2)) h.
+objectPath s h = P.join (P.join (P.join (root s) "objects") (String.sub h 0 2)) h.
 
 has : Store -> String -> Bool .
 has s h = validHash h and F.isFile (objectPath s h).
@@ -80,12 +80,12 @@ putBytes : Store -> O.Option String -> String -> Result String String .
 putBytes s expected bytes = case expectation expected (D.sha256 bytes) of
     Err why -> Err why
   | Ok h ->
-      if has s h then sameSize s h (strlen bytes)
+      if has s h then sameSize s h (String.len bytes)
       else
         tmp = P.join (P.join (root s) "tmp") "{h}.{Sys.timeUs Unit}";
         case F.writeText tmp bytes of
           Err why -> Err "cannot write {tmp}: {why}"
-        | Ok _ -> settle s h (strlen bytes) tmp.
+        | Ok _ -> settle s h (String.len bytes) tmp.
 
 # put the bytes of a file, streamed: a file of any size costs one read at a time
 putFile : Store -> O.Option String -> String -> Result String String .
@@ -109,7 +109,7 @@ sameSize s h n = case size s h of
 # move a checked temporary file into its place
 settle : Store -> String -> Int -> String -> Result String String .
 settle s h n tmp =
-  dir = P.join (P.join (root s) "objects") (substr h 0 2);
+  dir = P.join (P.join (root s) "objects") (String.sub h 0 2);
   case F.create dir of
     Err why -> _ = F.remove tmp; Err "cannot create {dir}: {why}"
   | Ok _ -> (case F.rename tmp (objectPath s h) of
@@ -139,10 +139,10 @@ pump src dst = Sys.loop (Ok (D.init, 0)) (fn acc -> case acc of
   | Ok (st, n) -> (case ST.read 65536 src of
       Err why -> (False, Err "read: {why}")
     | Ok bytes ->
-        if strlen bytes == 0 then (False, Ok (st, n))
+        if String.len bytes == 0 then (False, Ok (st, n))
         else case ST.write bytes dst of
             Err why -> (False, Err "write: {why}")
-          | Ok _ -> (True, Ok (D.update bytes st, n + strlen bytes)))).
+          | Ok _ -> (True, Ok (D.update bytes st, n + String.len bytes)))).
 
 # ---- checking ----------------------------------------------------------------------
 

@@ -32,7 +32,7 @@ usage = "usage: fpr sol tools/ingest.sol [--root=data] [--id=sample] [--title=TE
 
 optionIn : List String -> String -> String -> String .
 optionIn argv name fallback = case L.find (fn a -> S.startsWith "--{name}=" a) argv of
-    O.Some a -> S.dropLeft (strlen name + 3) a
+    O.Some a -> S.dropLeft (String.len name + 3) a
   | O.None -> fallback.
 
 known : String -> Bool .
@@ -142,7 +142,7 @@ durationMs : String -> Int .
 durationMs t =
   number = case S.split "," t of x :: _ -> x | Nil -> t;
   case S.split "." number of
-      [whole, frac] -> wholeNumber whole * 1000 + wholeNumber (S.left 3 (strcat frac "000"))
+      [whole, frac] -> wholeNumber whole * 1000 + wholeNumber (S.left 3 (String.cat frac "000"))
     | _ -> wholeNumber number * 1000.
 
 wholeNumber : String -> Int .
@@ -269,6 +269,6 @@ argv =
      ("manifest", J.JStr manifest), ("progressive", J.JStr (hashOf hashes "{work}/progressive.mp4")),
      ("poster", J.JStr (hashOf hashes "{work}/poster.jpg"))];
    _ = capture ["mkdir", "-p", "{root}/videos"];
-   _ = writeNow "{root}/videos/{id}.json" (strcat (J.pretty pointer) "\n");
+   _ = writeNow "{root}/videos/{id}.json" (String.cat (J.pretty pointer) "\n");
    _ = (if L.member "--keep-work" argv then "" else capture ["rm", "-rf", work]);
    print "published {id}: manifest {manifest}\n  pointer: {root}/videos/{id}.json\n  serve it: build/vp serve --root={root}, then open http://127.0.0.1:8080/watch/{id}".

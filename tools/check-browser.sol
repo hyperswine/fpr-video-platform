@@ -19,7 +19,7 @@ usage = "usage: fpr sol tools/check-browser.sol [--root=data] [--video=sample] [
 
 optionIn : List String -> String -> String -> String .
 optionIn argv name fallback = case L.find (fn a -> S.startsWith "--{name}=" a) argv of
-    O.Some a -> S.dropLeft (strlen name + 3) a
+    O.Some a -> S.dropLeft (String.len name + 3) a
   | O.None -> fallback.
 
 known : String -> Bool .
@@ -49,7 +49,7 @@ needPlaywright u = case Proc.runNow (ProcessSpec ["node", "-e", "require('playwr
 # "vp: serving ROOT at http://HOST:PORT/" -> "http://HOST:PORT"
 baseIn : String -> String .
 baseIn line = case L.reverse (S.split "http://" (S.trim line)) of
-    hostPort :: _ -> "http://{S.left (strlen hostPort - 1) hostPort}"
+    hostPort :: _ -> "http://{S.left (String.len hostPort - 1) hostPort}"
   | Nil -> "".
 
 # the check, against an origin that has said where it listens

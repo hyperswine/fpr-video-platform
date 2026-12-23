@@ -23,15 +23,15 @@ timeOf t0 =
   t = S.trim t0;
   parts = S.split ":" t;
   secs = (case L.reverse parts of last :: _ -> last | Nil -> "");
-  digits = fn x -> strlen x > 0 and S.allChars (fn c -> c >= 48 and c <= 57) x;
+  digits = fn x -> String.len x > 0 and S.allChars (fn c -> c >= 48 and c <= 57) x;
   case S.split "." secs of
     [whole, frac] ->
-      if not (digits whole and digits frac and strlen frac == 3 and strlen whole == 2) then O.None
+      if not (digits whole and digits frac and String.len frac == 3 and String.len whole == 2) then O.None
       else
         tail = (case parts of
             [_] -> O.None
-          | [m, _] -> if digits m and strlen m == 2 then O.Some (int m * 60) else O.None
-          | [h, m, _] -> if digits h and strlen h >= 2 and digits m and strlen m == 2 then O.Some (int h * 3600 + int m * 60) else O.None
+          | [m, _] -> if digits m and String.len m == 2 then O.Some (int m * 60) else O.None
+          | [h, m, _] -> if digits h and String.len h >= 2 and digits m and String.len m == 2 then O.Some (int h * 3600 + int m * 60) else O.None
           | _ -> O.None);
         (case tail of
             O.Some lead -> O.Some ((lead + int whole) * 1000 + int frac)
@@ -57,11 +57,11 @@ timing line =
 plain : String -> String .
 plain t =
   stripped = L.fold (fn acc i -> case acc of (out, inTag) ->
-      c = charAt t i;
+      c = String.at t i;
       if c == 60 then (out, True)
       else if c == 62 and inTag then (out, False)
       else if inTag then (out, True)
-      else (substr t i 1 :: out, False)) (Nil, False) (L.range 0 (strlen t - 1));
+      else (String.sub t i 1 :: out, False)) (Nil, False) (L.range 0 (String.len t - 1));
   joined = (case stripped of (out, _) -> strJoin "" (L.reverse out));
   L.fold (fn s pair -> case pair of (from, to) -> S.replace from to s) joined
     [("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "), ("&lrm;", ""), ("&rlm;", ""), ("&amp;", "&")].
@@ -78,7 +78,7 @@ blocks body =
 # the cues of a WebVTT file, in the file's order (Err: it is not WebVTT)
 parse : String -> Result (List Cue) String .
 parse body0 =
-  bom = strJoin "" [chr 239, chr 187, chr 191];
+  bom = strJoin "" [String.fromCode 239, String.fromCode 187, String.fromCode 191];
   body = if S.startsWith bom body0 then S.dropLeft 3 body0 else body0;
   if not (S.startsWith "WEBVTT" body) then Err "not WebVTT: it does not start with WEBVTT"
   else Ok (L.filterMap cueOf (L.drop 1 (blocks body))).

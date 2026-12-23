@@ -45,7 +45,7 @@ Entry = Record { id : String, title : String, uploader : String, duration : Int,
 # its length is bounded by the file system's name limit (255 bytes, less
 # ".json"), not by a choice made here.
 validId : String -> Bool .
-validId id = strlen id > 0 and strlen id <= 250 and
+validId id = String.len id > 0 and String.len id <= 250 and
   S.allChars (fn c -> (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95) id.
 
 pointerPath : String -> String -> String .
@@ -128,7 +128,7 @@ read root = case F.list (P.join root "videos") of
 
 load : String -> String -> O.Option (String, String, Int, String) .
 load root name =
-  id = if S.endsWith ".json" name then S.left (strlen name - 5) name else "";
+  id = if S.endsWith ".json" name then S.left (String.len name - 5) name else "";
   case pointerText root id of
     O.None -> O.None
   | O.Some json -> (case J.parse json of
@@ -172,7 +172,7 @@ change root id f = case pointerText root id of
       | Ok doc2 ->
           path = pointerPath root id;
           tmp = "{path}.{Sys.timeUs Unit}.part";
-          case F.writeText tmp (strcat (J.pretty doc2) "\n") of
+          case F.writeText tmp (String.cat (J.pretty doc2) "\n") of
             Err why -> Err "cannot write {path}: {why}"
           | Ok _ -> (case F.rename tmp path of Ok _ -> Ok Unit | Err why -> Err "cannot rename {path}: {why}"))).
 

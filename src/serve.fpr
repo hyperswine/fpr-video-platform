@@ -71,7 +71,7 @@ handler cfg r conn peer =
 # a response that ends the connection, for a request that cannot be answered
 refuse conn status msg =
   resp = Origin.text status msg;
-  _ = ST.write (strcat (Http1.renderHead status (L.append resp.headers
+  _ = ST.write (String.cat (Http1.renderHead status (L.append resp.headers
     [("Date", Http1.imfDate (C.now Unit)), ("Connection", "close")])) msg) conn;
   Unit.
 
@@ -127,7 +127,7 @@ Short = Type (PeerGone String | Fault String).
 transmit : ST.Stream -> String -> Origin.Body -> Result Unit Short .
 transmit conn head body = case body of
     Origin.Empty -> wrote (ST.write head conn)
-  | Origin.Held b -> wrote (ST.write (strcat head b) conn)
+  | Origin.Held b -> wrote (ST.write (String.cat head b) conn)
   | Origin.Slice path at n -> sendSlice conn head path at n.
 
 wrote : Result Unit String -> Result Unit Short .
@@ -170,8 +170,8 @@ pumpSlice src conn head n =
       else case ST.read (if left < 65536 then left else 65536) src of
           Err why -> (False, (left, pending, Err (Fault "read: {why}")))
         | Ok bytes ->
-            if strlen bytes == 0 then (False, (left, pending, Err (Fault "the file ended {left} bytes early")))
-            else case ST.write (strcat pending bytes) conn of
+            if String.len bytes == 0 then (False, (left, pending, Err (Fault "the file ended {left} bytes early")))
+            else case ST.write (String.cat pending bytes) conn of
                 Err why -> (False, (left, "", Err (PeerGone why)))
-              | Ok _ -> (True, (left - strlen bytes, "", Ok Unit)));
+              | Ok _ -> (True, (left - String.len bytes, "", Ok Unit)));
   case final of (_, _, result) -> result.

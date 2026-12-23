@@ -76,7 +76,7 @@ startOf url =
   t = param "t" url;
   case S.split "." t of
     [whole] -> (case S.toInt whole of Ok n -> (if n >= 0 then n * 1000 else 0 - 1) | Err _ -> 0 - 1)
-  | [whole, frac] -> (case (S.toInt whole, S.toInt (S.left 3 (strcat frac "00"))) of
+  | [whole, frac] -> (case (S.toInt whole, S.toInt (S.left 3 (String.cat frac "00"))) of
       (Ok n, Ok f) -> if n >= 0 and f >= 0 then n * 1000 + f else 0 - 1
     | _ -> 0 - 1)
   | _ -> 0 - 1.

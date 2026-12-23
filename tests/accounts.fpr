@@ -134,7 +134,7 @@ main =
     Test.equal "slug: words" "hiveform-vs-republic-vi" (Ingest.slug "Hiveform vs Republic VI"),
     Test.equal "slug: punctuation and spaces collapse, none at the ends" "hello-world-2" (Ingest.slug "  --Hello,  World!! (2) "),
     Test.equal "slug: nothing ASCII left" "video" (Ingest.slug "日本語"),
-    Test.that "slug: at most 240 bytes" (strlen (Ingest.slug (S.repeat 300 "ab ")) <= 240 and strlen (Ingest.slug (S.repeat 300 "abc")) == 240),
+    Test.that "slug: at most 240 bytes" (String.len (Ingest.slug (S.repeat 300 "ab ")) <= 240 and String.len (Ingest.slug (S.repeat 300 "abc")) == 240),
     Test.that "slug: a valid video ID" (L.all (fn t -> Catalogue.validId (Ingest.slug t)) ["A", "日本", S.repeat 300 "x-", "a.b"]),
     Test.equal "unique: free" "clip" (Ingest.uniqueId (fn id -> False) "Clip"),
     Test.equal "unique: taken twice" "clip-3" (Ingest.uniqueId (fn id -> id == "clip" or id == "clip-2") "Clip"),

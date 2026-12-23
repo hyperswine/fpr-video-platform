@@ -18,6 +18,7 @@ profile extbase.
 #
 # The ingest runs as `build/vp ingest`, so the test builds build/vp when it is
 # missing or older than a source file, and needs ffmpeg and ffprobe on PATH.
+T = use "std/typedactor".
 App = use "../src/app".
 Pages = use "../src/pages".
 Accounts = use "../src/accounts".
@@ -41,11 +42,11 @@ L = use "std/list".
 # a client's text frame: masked (with a zero key, which leaves the bytes as they are)
 frameOf : String -> String .
 frameOf payload =
-  n = strlen payload;
-  len = if n < 126 then chr (128 + n)
-    else if n < 65536 then strJoin "" [chr 254, chr (n / 256), chr (band n 255)]
-    else strJoin "" [chr 255, chr 0, chr 0, chr 0, chr 0, chr (band (n / 16777216) 255), chr (band (n / 65536) 255), chr (band (n / 256) 255), chr (band n 255)];
-  strJoin "" [chr 129, len, chr 0, chr 0, chr 0, chr 0, payload].
+  n = String.len payload;
+  len = if n < 126 then String.fromCode (128 + n)
+    else if n < 65536 then strJoin "" [String.fromCode 254, String.fromCode (n / 256), String.fromCode (band n 255)]
+    else strJoin "" [String.fromCode 255, String.fromCode 0, String.fromCode 0, String.fromCode 0, String.fromCode 0, String.fromCode (band (n / 16777216) 255), String.fromCode (band (n / 65536) 255), String.fromCode (band (n / 256) 255), String.fromCode (band n 255)];
+  strJoin "" [String.fromCode 129, len, String.fromCode 0, String.fromCode 0, String.fromCode 0, String.fromCode 0, payload].
 
 # send a message of the app: "=" and the whole message, or "+" with the last field as the argument
 sendMsg conn msg = ST.write (frameOf (J.render (J.JObj [("msg", J.JStr (G.wire App.codec msg)), ("arg", J.JStr "")]))) conn.
@@ -56,29 +57,29 @@ sendUpload conn file = ST.write (frameOf (J.render (J.JObj [("msg", J.JStr (G.op
 # page's, so a small clip still takes several; the session takes any length.
 # Answers the pieces sent and the reader after the last.
 sendFile conn selection name bytes piece r0 =
-  size = strlen bytes;
+  size = String.len bytes;
   _ = sendUpload conn "{selection}:start:{size}:{name}";
   Sys.loop (r0, 0, 0) (fn st -> case st of (r, n, at0) ->
     if at0 >= size then (False, st)
     else
       (frame, _, r2) = until "\"detail\":\"{selection}:" 10000 r;
       at = (case frame of
-          Ok t -> (case J.parse t of Ok doc -> (case S.toInt (S.dropLeft (strlen "{selection}:") (field "detail" doc)) of Ok k -> k | Err _ -> 0 - 1) | Err _ -> 0 - 1)
+          Ok t -> (case J.parse t of Ok doc -> (case S.toInt (S.dropLeft (String.len "{selection}:") (field "detail" doc)) of Ok k -> k | Err _ -> 0 - 1) | Err _ -> 0 - 1)
         | Err _ -> 0 - 1);
       if at < 0 then (False, (r2, n, size))
       else
         len = (if size - at < piece then size - at else piece);
-        _ = sendUpload conn "{selection}:piece:{at}:{E.base64 (substr bytes at len)}";
+        _ = sendUpload conn "{selection}:piece:{at}:{E.base64 (String.sub bytes at len)}";
         (True, (r2, n + 1, at + len))).
 
 bigEndian : String -> Int .
-bigEndian b = L.fold (fn n i -> n * 256 + charAt b i) 0 (L.range 0 (strlen b - 1)).
+bigEndian b = L.fold (fn n i -> n * 256 + String.at b i) 0 (L.range 0 (String.len b - 1)).
 
 # one frame from the server (never masked): its payload
 readFrame ms r = case ST.readExactlyWithin ms 2 r of
     (Err why, r2) -> (Err why, r2)
   | (Ok h, r2) ->
-      len7 = band (charAt h 1) 127;
+      len7 = band (String.at h 1) 127;
       (lenRes, r3) = (if len7 < 126 then (Ok len7, r2)
         else case ST.readExactlyWithin ms (if len7 == 126 then 2 else 8) r2 of
           (Ok b, rx) -> (Ok (bigEndian b), rx)
@@ -95,7 +96,7 @@ until want ms r0 =
     if left <= 0 then (False, st)
     else case readFrame left r of
       (Err why, r2) -> (False, (r2, Err "{why} before {want}", seen))
-    | (Ok text, r2) -> if S.contains want text then (False, (r2, Ok text, strcat seen text)) else (True, (r2, found, strcat seen text)));
+    | (Ok text, r2) -> if S.contains want text then (False, (r2, Ok text, String.cat seen text)) else (True, (r2, found, String.cat seen text)));
   (found, seen, r).
 
 # a session opened at `url`
@@ -184,13 +185,14 @@ main =
   _ = (case made of Ok r -> if r.status == 0 then Unit else error "ffmpeg: {r.err}" | Err why -> error "ffmpeg: {why}");
   clipBytes = case F.readBytes clip of Ok b -> b | Err why -> error why;
   pubT = Signer.publicHex seedT;
-  me = myself 0;
-  _ = spawn (fn self -> App.run { root = root, host = "127.0.0.1", port = 0, quiet = True, state = P.join root "live.kvlog",
-        ffmpeg = "ffmpeg", ffprobe = "ffprobe", vp = vp, maxUpload = 12000000, ingestLimitS = 600,
-        lockoutAfter = 2, lockoutS = 900,
-        registration = True, signupsPerHour = 20, uploadsPerDay = 20, whisper = "", whisperModel = "", vadModel = "",
-        ready = (fn p -> _ = send me p; Unit) });
-  port = receive me;
+  port = T.withMailbox (fn inbox ->
+    here = T.address inbox;
+    _ = spawn (fn self -> App.run { root = root, host = "127.0.0.1", port = 0, quiet = True, state = P.join root "live.kvlog",
+          ffmpeg = "ffmpeg", ffprobe = "ffprobe", vp = vp, maxUpload = 12000000, ingestLimitS = 600,
+          lockoutAfter = 2, lockoutS = 900,
+          registration = True, signupsPerHour = 20, uploadsPerDay = 20, whisper = "", whisperModel = "", vadModel = "",
+          ready = (fn p -> _ = send here p; Unit) });
+    receive inbox);
   (_, upload0) = get port "/upload";
   # signing up: a bad name, then a name; the page makes its key and signs the challenge
   (c, r0) = connect port "/register";
@@ -356,7 +358,7 @@ main =
     Test.that "sign-up: a short name is refused" (isOk shortName),
     Test.equal "sign-up: the page is told to make a key" ("create", "") (orderOf createFrame),
     Test.equal "sign-up: then to sign a challenge" "sign" signOp,
-    Test.that "sign-up: the challenge names its purpose and 64 hex digits" (S.startsWith "video-platform/signin\n" challengeText and strlen challengeText == 22 + 64),
+    Test.that "sign-up: the challenge names its purpose and 64 hex digits" (S.startsWith "video-platform/signin\n" challengeText and String.len challengeText == 22 + 64),
     Test.that "sign-up: the account is made and the page moved to the list, saying to save the key file" (isOk moved and isOk accountPage),
     Test.that "sign-up: the name is trimmed and lower-cased, the tag the key's" (S.contains "tester#eh7ddx" accountSeen),
     Test.equal "the key file is offered under the handle" ("save", "") (orderOf saveFrame),

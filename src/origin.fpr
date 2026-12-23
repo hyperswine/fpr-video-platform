@@ -55,7 +55,7 @@ cacheControl c = case c of
 Body = Type (Empty | Held String | Slice String Int Int).
 
 bodyLength : Body -> Int .
-bodyLength b = case b of Empty -> 0 | Held s -> strlen s | Slice _ _ n -> n.
+bodyLength b = case b of Empty -> 0 | Held s -> String.len s | Slice _ _ n -> n.
 
 response : Int -> List (String, String) -> Body -> { status : Int, headers : List (String, String), body : Body } .
 response status hs body = { status = status, headers = hs, body = body }.
@@ -63,7 +63,7 @@ response status hs body = { status = status, headers = hs, body = body }.
 text : Int -> String -> { status : Int, headers : List (String, String), body : Body } .
 text status msg = response status
   [("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", cacheControl Uncached),
-   ("Content-Length", str (strlen msg))]
+   ("Content-Length", str (String.len msg))]
   (Held msg).
 
 notAllowed : Route -> { status : Int, headers : List (String, String), body : Body } .
@@ -84,10 +84,10 @@ mp4Boxes = ["ftyp", "styp", "moof", "moov", "sidx", "mdat", "free", "emsg", "prf
 sniff : String -> String .
 sniff b =
   if S.startsWith "#EXTM3U" b then "application/vnd.apple.mpegurl"
-  else if strlen b >= 8 and L.member (substr b 4 4) mp4Boxes then "video/mp4"
-  else if S.startsWith (strJoin "" [chr 255, chr 216, chr 255]) b then "image/jpeg"
-  else if S.startsWith (strJoin "" [chr 137, "PNG\r\n", chr 26, "\n"]) b then "image/png"
-  else if S.startsWith "RIFF" b and substr b 8 4 == "WEBP" then "image/webp"
+  else if String.len b >= 8 and L.member (String.sub b 4 4) mp4Boxes then "video/mp4"
+  else if S.startsWith (strJoin "" [String.fromCode 255, String.fromCode 216, String.fromCode 255]) b then "image/jpeg"
+  else if S.startsWith (strJoin "" [String.fromCode 137, "PNG\r\n", String.fromCode 26, "\n"]) b then "image/png"
+  else if S.startsWith "RIFF" b and String.sub b 8 4 == "WEBP" then "image/webp"
   else if S.startsWith "WEBVTT" b then "text/vtt; charset=utf-8"
   else "application/octet-stream".
 
@@ -131,7 +131,7 @@ objectResponse method hs h facts = case facts of
               msg = "range not satisfiable\n";
               response 416
                 (L.append corsHeaders [("Content-Range", "bytes */{size}"), ("Content-Type", "text/plain; charset=utf-8"),
-                  ("Cache-Control", cacheControl Uncached), ("Content-Length", str (strlen msg))])
+                  ("Cache-Control", cacheControl Uncached), ("Content-Length", str (String.len msg))])
                 (Held msg).
 
 # CORS preflight for /o/ and /v/: a player in another origin may send Range
@@ -159,5 +159,5 @@ pointerResponse method hs facts = case facts of
         Http1.PreconditionFailed -> text 412 "precondition failed\n"
       | Http1.NotModified -> response 304 base Empty
       | Http1.Proceed -> response 200
-          (L.append base [("Content-Type", "application/json"), ("Content-Length", str (strlen json))])
+          (L.append base [("Content-Type", "application/json"), ("Content-Length", str (String.len json))])
           (Held json).

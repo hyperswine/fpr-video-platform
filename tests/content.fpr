@@ -81,7 +81,7 @@ main =
       [(0, 2220, "Welcome to the Terra & 2."), (2720, 7240, "The hive form"), (7240, 8000, "The hive form"), (8000, 9000, ""), (9500, 90000, "past the end")]
       (cuesOf sampleVtt),
     Test.that "vtt: a file that does not start with WEBVTT is refused" (not (isOk (Vtt.parse "00:00.000 --> 00:01.000\nhi"))),
-    Test.equal "vtt: a byte-order mark is allowed" 1 (L.length (cuesOf (strJoin "" [chr 239, chr 187, chr 191, "WEBVTT\n\n00:00.000 --> 00:01.000\nhi\n"]))),
+    Test.equal "vtt: a byte-order mark is allowed" 1 (L.length (cuesOf (strJoin "" [String.fromCode 239, String.fromCode 187, String.fromCode 191, "WEBVTT\n\n00:00.000 --> 00:01.000\nhi\n"]))),
     Test.equal "vtt: a bad time is not a cue" 0 (L.length (cuesOf "WEBVTT\n\n0:00.000 --> 00:01.000\nhi\n")),
     Test.equal "vtt: tidy drops empty and repeated cues and keeps times inside the video"
       [(0, 2220, "Welcome to the Terra & 2."), (2720, 7240, "The hive form"), (9500, 10000, "past the end")]
@@ -118,8 +118,8 @@ main =
     Test.equal "search: words may come from a field and a comment" ["older"] (ids "republic map"),
     Test.equal "snippet: a short description whole" "abc def" (Search.around "abc def" "def" False),
     Test.that "snippet: a long one cut around the word, with ellipses"
-      (case Search.around (strcat longDesc " needle here and more text after it to make it long enough to cut at the end too") "needle" False of
-         t -> S.contains "needle" t and S.startsWith "..." t and strlen t < 200),
+      (case Search.around (String.cat longDesc " needle here and more text after it to make it long enough to cut at the end too") "needle" False of
+         t -> S.contains "needle" t and S.startsWith "..." t and String.len t < 200),
     # tags
     Test.equal "tags: words, lower-cased, repeats dropped" (Ok ["terra", "ii", "strategy"]) (Ingest.tagsOf "Terra-II, strategy #terra"),
     Test.that "tags: more than 12 are refused" (not (isOk (Ingest.tagsOf (strJoin " " (L.map (fn i -> "t{i}") (L.range 1 13)))))),

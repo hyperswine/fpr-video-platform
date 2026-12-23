@@ -31,7 +31,7 @@ main = Test.run [
   Test.equal "line folding is refused" 400 (status (parse "GET / HTTP/1.1\r\nHost: a\r\nX-A: b\r\n  c")),
   Test.equal "space before the colon is refused" 400 (status (parse "GET / HTTP/1.1\r\nHost : a")),
   Test.equal "a header line without a colon is refused" 400 (status (parse "GET / HTTP/1.1\r\nHost: a\r\nnonsense")),
-  Test.equal "NUL in a value is refused" 400 (status (parse "GET / HTTP/1.1\r\nHost: a{chr 0}b")),
+  Test.equal "NUL in a value is refused" 400 (status (parse "GET / HTTP/1.1\r\nHost: a{String.fromCode 0}b")),
   Test.equal "HTTP/2.0 is not supported" 505 (status (parse "GET / HTTP/2.0\r\nHost: a")),
   Test.equal "a garbled version is refused" 400 (status (parse "GET / HTTQ/1.1\r\nHost: a")),
   Test.equal "an extra word is refused" 400 (status (parse "GET / HTTP/1.1 x\r\nHost: a")),

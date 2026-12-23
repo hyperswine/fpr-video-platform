@@ -13,7 +13,7 @@ etag = "\"{h}\"".
 plan1000 v = Http1.rangePlan 1000 (O.Some v).
 
 # an object of 1000 bytes whose first bytes are an fMP4 segment
-facts = O.Some ("data/objects/2c/{h}", 1000, strJoin "" [chr 0, chr 0, chr 0, chr 24, "styp"]).
+facts = O.Some ("data/objects/2c/{h}", 1000, strJoin "" [String.fromCode 0, String.fromCode 0, String.fromCode 0, String.fromCode 24, "styp"]).
 
 get hs = Origin.objectResponse "GET" hs h facts.
 headOf hs = Origin.objectResponse "HEAD" hs h facts.

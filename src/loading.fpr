@@ -3,7 +3,7 @@ profile extbase.
 # response or an older navigation. Only a matching screen completes a visit.
 JS = use "std/javascript".
 
-rule selector body = selector + chr 123 + body + chr 125.
+rule selector body = selector + String.fromCode 123 + body + String.fromCode 125.
 
 css = strJoin "\n" [
   rule "#vp-loading" "display:none;position:fixed;z-index:2147483646;pointer-events:none;top:14px;left:50%;transform:translateX(-50%);padding:9px 16px;border-radius:24px;background:#172032;color:#f5f8ff;border:1px solid #43526b;font:500 14px system-ui;box-shadow:0 4px 20px #0005",

@@ -85,6 +85,7 @@ profile extbase.
 # runs in the background and reports progress through its status file.
 
 Live = use "std/live".
+Mvu = use "std/mvu".
 G = use "std/view".
 UI = use "std/ui".
 Keys = use "std/signkey".
@@ -345,8 +346,8 @@ megabytes n = "{n / 1000000}.{(n % 1000000) / 100000} MB".
 grouped : Int -> String .
 grouped n =
   t = "{n}";
-  k = strlen t;
-  strJoin "" (L.map (fn i -> if i > 0 and (k - i) % 3 == 0 then ",{substr t i 1}" else substr t i 1) (L.range 0 (k - 1))).
+  k = String.len t;
+  strJoin "" (L.map (fn i -> if i > 0 and (k - i) % 3 == 0 then ",{String.sub t i 1}" else String.sub t i 1) (L.range 0 (k - 1))).
 
 # If an append is running, its completion cleans up the old key after it
 # writes. Removing that path before the worker ran could leave a stray file.
@@ -361,18 +362,18 @@ beginUpload cfg sid selection name size v m =
   else
     old = uploadRemovals cfg v;
     cleared = { (clearReceive v) | recvSelection = selection, staged = 0, stagedName = "" };
-    if size > cfg.maxUpload then (put sid { cleared | note = tooLarge cfg name size } m, Upload.ask sid selection (0 - 1) :: old)
-    else if size == 0 then (put sid { cleared | note = "{name} is empty." } m, Upload.ask sid selection (0 - 1) :: old)
+    if size > cfg.maxUpload then (put sid { cleared | note = tooLarge cfg name size } m, Upload.askPiece sid selection (0 - 1) :: old)
+    else if size == 0 then (put sid { cleared | note = "{name} is empty." } m, Upload.askPiece sid selection (0 - 1) :: old)
     else
       key = m.nextKey;
       (put sid { cleared | receiving = key, recvName = name, recvSize = size, note = receivingNote name 0 size } { m | nextKey = key + 1 },
-       Upload.ask sid selection 0 :: old).
+       Upload.askPiece sid selection 0 :: old).
 
 writePiece cfg sid key at size b64 =
   Live.Run (fn u -> case E.fromBase64 b64 of
        Err why -> Pages.PieceKept sid key at 0 "the piece is not base64: {why}"
      | Ok bytes ->
-         n = strlen bytes;
+         n = String.len bytes;
          if n == 0 or n > G.pieceBytes or n > size - at then Pages.PieceKept sid key at 0 "the file is not the size the page said"
          else case F.appendText (tmpFile cfg.root key "video") bytes of
              Ok _ -> Pages.PieceKept sid key at n ""
@@ -395,7 +396,7 @@ picked cfg sid wire m =
         | G.UpBad why ->
             if v.receiving == 0 or selection != v.recvSelection then (m, Nil)
             else (put sid { (clearReceive v) | note = "The file could not be sent: {why}" } m,
-                  Upload.ask sid selection (0 - 1) :: uploadRemovals cfg v)).
+                  Upload.askPiece sid selection (0 - 1) :: uploadRemovals cfg v)).
 
 tooLarge cfg name size = "{name} is {grouped size} bytes: the limit is {grouped cfg.maxUpload} bytes ({cfg.maxUpload / 1000000} MB).".
 
@@ -409,15 +410,15 @@ pieceKept cfg sid key at n why m =
   else if not v.recvBusy or at != v.recvGot then (m, Nil)
   else if why != "" then
     (put sid { (clearReceive v) | note = "The file could not be kept: {why}" } m,
-     [Upload.ask sid v.recvSelection (0 - 1), cleanUp cfg.root key])
+     [Upload.askPiece sid v.recvSelection (0 - 1), cleanUp cfg.root key])
   else
     got = at + n;
     if got == v.recvSize then
       (put sid { (clearReceive v) | staged = key, stagedName = v.recvName,
         note = "{v.recvName} ({megabytes got}) is here: give it a title and press Publish." } m,
-       [Upload.ask sid v.recvSelection (0 - 1)])
+       [Upload.askPiece sid v.recvSelection (0 - 1)])
     else (put sid { v | recvGot = got, recvBusy = False, note = receivingNote v.recvName got v.recvSize } m,
-          [Upload.ask sid v.recvSelection got]).
+          [Upload.askPiece sid v.recvSelection got]).
 
 # is a video ID in use: a video, a pointer on disk, or a job's
 taken cfg m id = L.any (fn e -> e.id == id) m.videos or L.any (fn j -> j.kind == "ingest" and j.id == id and j.state != "failed") m.jobs
@@ -810,13 +811,13 @@ run s =
         | Err why -> _ = Sys.stderr "vp serve: {why}: starting with no comments, likes or plays\n"; Social.empty);
       init0 = withNotes (withVideos raw { videos = Nil, docs = Nil, notes = Nil, sessions = Nil, social = social, now = Clock.now Unit,
                    fails = Nil, signups = Nil, jobs = Nil, nextKey = Clock.now Unit * 1000 });
-      _ = Live.serveRoutedStatus
-        { Live.routedDefaults | address = s.host, port = s.port, store = s.state, title = "Videos", journal = False,
+      config = { Live.routedDefaults | address = s.host, port = s.port, store = s.state, title = "Videos", journal = False,
           script = strJoin "" [LJ.src Unit, Media.script engine, Keys.script Pages.keys, "\n", Upload.script Unit, "\n", Loading.script Unit], body = UI.body, ready = s.ready,
-          handlers = [("/o/", objects), ("/v/", objects), ("/health", objects)] }
-        { init = backlog s videos init0,
+          handlers = [("/o/", objects), ("/v/", objects), ("/health", objects)] };
+      site = { init = backlog s videos init0,
           update = update s, fields = Nil, codec = codec,
           subs = subs,
           css = (fn p -> Loading.css), cache = (Nil, Nil), view = (fn sid p cache -> paint engine most p cache),
           project = project s, same = (fn a b -> untimed a == untimed b), route = Pages.Arrive, title = titleOf, status = statusOf };
+      _ = Mvu.run (Live.driver (Live.withStatus config site)) (Live.application site);
       Unit.

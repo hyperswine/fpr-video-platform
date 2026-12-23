@@ -112,7 +112,7 @@ append root line =
   path = socialPath root;
   case F.create root of
     Err why -> Err "cannot create {root}: {why}"
-  | Ok _ -> (case F.appendText path (strcat line "\n") of
+  | Ok _ -> (case F.appendText path (String.cat line "\n") of
       Err why -> Err "cannot write {path}: {why}"
     | Ok _ -> Ok Unit).
 
@@ -133,7 +133,7 @@ likeCount video likes = L.count (fn l -> case l of (v, _) -> v == video) likes.
 commentProblem : String -> String .
 commentProblem t =
   if S.trim t == "" then "Write something first."
-  else if strlen t > maxComment then "A comment is at most {maxComment} characters."
+  else if String.len t > maxComment then "A comment is at most {maxComment} characters."
   else if not (S.allChars (fn c -> c == 10 or (c >= 32 and c != 127)) t) then "A comment cannot hold control characters."
   else "".
 

@@ -9,7 +9,7 @@ L = use "std/list".
 
 # little-endian bytes of n, `count` of them
 le : Int -> Int -> String .
-le n count = strJoin "" (L.map (fn i -> chr (band (BITSHIFTR n (8 * i)) 255)) (L.range 0 (count - 1))).
+le n count = strJoin "" (L.map (fn i -> String.fromCode (band (BITSHIFTR n (8 * i)) 255)) (L.range 0 (count - 1))).
 
 # a point as 32 bytes: y, and x's low bit in the top bit
 encode : Ed.Point -> String .
@@ -23,9 +23,9 @@ encode pt =
 expand : String -> (Int, String) .
 expand seed =
   h = Sha.sha512Bytes seed;
-  a0 = Ed.littleEndian (substr h 0 32);
+  a0 = Ed.littleEndian (String.sub h 0 32);
   a = bor (band a0 (BITSHIFTL 1 254 - 8)) (BITSHIFTL 1 254);
-  (a, substr h 32 32).
+  (a, String.sub h 32 32).
 
 publicOf : String -> String .
 publicOf seed = case expand seed of (a, _) -> encode (Ed.times a Ed.base).
@@ -33,14 +33,14 @@ publicOf seed = case expand seed of (a, _) -> encode (Ed.times a Ed.base).
 sign : String -> String -> String .
 sign seed message = case expand seed of (a, prefix) ->
   pub = encode (Ed.times a Ed.base);
-  r = Ed.littleEndian (Sha.sha512Bytes (strcat prefix message)) % Ed.order;
+  r = Ed.littleEndian (Sha.sha512Bytes (String.cat prefix message)) % Ed.order;
   big = encode (Ed.times r Ed.base);
   k = Ed.littleEndian (Sha.sha512Bytes (strJoin "" [big, pub, message])) % Ed.order;
-  strcat big (le ((r + k * a) % Ed.order) 32).
+  String.cat big (le ((r + k * a) % Ed.order) 32).
 
 # hex in, hex out, with std/signkey's prefix: what the page would send
 publicHex : String -> String .
 publicHex seedHex = case E.fromHex seedHex of Ok s -> E.hex (publicOf s) | Err _ -> "".
 
 signHex : String -> String -> String .
-signHex seedHex message = case E.fromHex seedHex of Ok s -> E.hex (sign s (strcat "fpr-signkey/v1\n" message)) | Err _ -> "".
+signHex seedHex message = case E.fromHex seedHex of Ok s -> E.hex (sign s (String.cat "fpr-signkey/v1\n" message)) | Err _ -> "".

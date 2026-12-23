@@ -5,6 +5,7 @@ profile extbase.
 # conditional requests, the pages' first paint (what a browser without
 # scripts reads), the refusals that end a connection, and a peer that leaves
 # mid-body.
+T = use "std/typedactor".
 App = use "../src/app".
 Store = use "../src/store".
 PR = use "std/program".
@@ -75,7 +76,7 @@ once port bytes = case TCP.connect "127.0.0.1" port of
 # ---- the content -----------------------------------------------------------------------
 
 # an fMP4-looking object larger than one 64 KiB piece
-clipBytes = strJoin "" [chr 0, chr 0, chr 0, chr 24, "styp", S.repeat 7000 "0123456789"].
+clipBytes = strJoin "" [String.fromCode 0, String.fromCode 0, String.fromCode 0, String.fromCode 24, "styp", S.repeat 7000 "0123456789"].
 
 pointer h = strJoin "" ["\{\"format\":1,\"id\":\"clip\",\"title\":\"A <clip>\",\"uploader\":\"test\",",
   "\"duration_ms\":30000,\"state\":\"ready\",\"manifest\":\"{h}\",\"progressive\":\"{h}\",\"poster\":\"{h}\"}"].
@@ -86,13 +87,14 @@ main =
   h = case Store.putBytes store O.None clipBytes of Ok x -> x | Err why -> error why;
   _ = F.create (P.join root "videos");
   _ = F.writeText (P.join (P.join root "videos") "clip.json") (pointer h);
-  me = myself 0;
-  _ = spawn (fn self -> App.run { root = root, host = "127.0.0.1", port = 0, quiet = True,
-        state = P.join root "live.kvlog", ffmpeg = "ffmpeg", ffprobe = "ffprobe", vp = "vp", maxUpload = 12000000,
-        ingestLimitS = 1800, lockoutAfter = 5, lockoutS = 900,
-        registration = False, signupsPerHour = 20, uploadsPerDay = 20, whisper = "", whisperModel = "", vadModel = "",
-        ready = (fn p -> _ = send me p; Unit) });
-  port = receive me;
+  port = T.withMailbox (fn inbox ->
+    here = T.address inbox;
+    _ = spawn (fn self -> App.run { root = root, host = "127.0.0.1", port = 0, quiet = True,
+          state = P.join root "live.kvlog", ffmpeg = "ffmpeg", ffprobe = "ffprobe", vp = "vp", maxUpload = 12000000,
+          ingestLimitS = 1800, lockoutAfter = 5, lockoutS = 900,
+          registration = False, signupsPerHour = 20, uploadsPerDay = 20, whisper = "", whisperModel = "", vadModel = "",
+          ready = (fn p -> _ = send here p; Unit) });
+    receive inbox);
   conn = case TCP.connect "127.0.0.1" port of Ok c -> c | Err why -> error why;
   r0 = ST.reader conn;
   # one connection, many requests to the route handlers
@@ -103,7 +105,7 @@ main =
   (headed, r5) = exchange conn r4 "HEAD /o/{h} HTTP/1.1\r\nHost: test\r\n\r\n" True;
   (fresh, r6) = exchange conn r5 (getWith "/o/{h}" "If-None-Match: \"{h}\"") False;
   # two requests in one write: answered in order
-  _ = ST.write (strcat (get "/health") (get "/v/clip")) conn;
+  _ = ST.write (String.cat (get "/health") (get "/v/clip")) conn;
   (piped1, r7) = response False r6;
   (piped2, r8) = response False r7;
   (missing, r9) = exchange conn r8 (get "/o/{S.repeat 64 "0"}") False;
@@ -149,19 +151,19 @@ main =
   PR.exit (Test.run [
     Test.equal "whole object: 200" 200 (status whole),
     Test.equal "whole object: every byte, over 64 KiB" clipBytes (body whole),
-    Test.equal "whole object: Content-Length" (str (strlen clipBytes)) (header "content-length" whole),
+    Test.equal "whole object: Content-Length" (str (String.len clipBytes)) (header "content-length" whole),
     Test.equal "whole object: sniffed as video/mp4" "video/mp4" (header "content-type" whole),
     Test.equal "whole object: immutable" "public, max-age=31536000, immutable" (header "cache-control" whole),
     Test.equal "whole object: the date is there" True (S.endsWith " GMT" (header "date" whole)),
     Test.equal "keep-alive in 1.1 needs no Connection header" "" (header "connection" whole),
     Test.equal "range: 206" 206 (status part),
-    Test.equal "range: the ten bytes" (substr clipBytes 10 10) (body part),
-    Test.equal "range: Content-Range" "bytes 10-19/{strlen clipBytes}" (header "content-range" part),
-    Test.equal "suffix range: the last five bytes" (substr clipBytes (strlen clipBytes - 5) 5) (body tail),
+    Test.equal "range: the ten bytes" (String.sub clipBytes 10 10) (body part),
+    Test.equal "range: Content-Range" "bytes 10-19/{String.len clipBytes}" (header "content-range" part),
+    Test.equal "suffix range: the last five bytes" (String.sub clipBytes (String.len clipBytes - 5) 5) (body tail),
     Test.equal "range past the end: 416" 416 (status beyond),
-    Test.equal "range past the end: the size" "bytes */{strlen clipBytes}" (header "content-range" beyond),
+    Test.equal "range past the end: the size" "bytes */{String.len clipBytes}" (header "content-range" beyond),
     Test.equal "HEAD: 200" 200 (status headed),
-    Test.equal "HEAD: the length GET would send" (str (strlen clipBytes)) (header "content-length" headed),
+    Test.equal "HEAD: the length GET would send" (str (String.len clipBytes)) (header "content-length" headed),
     Test.equal "If-None-Match: 304" 304 (status fresh),
     Test.equal "304: the tag again" "\"{h}\"" (header "etag" fresh),
     Test.equal "pipelined: first" "ok\n" (body piped1),
@@ -201,7 +203,7 @@ main =
     Test.equal "a request with a body: then closed" "closed" bodyAfter,
     Test.equal "a peer that leaves mid-body" "left after the head" left,
     Test.equal "after it left: the next connection is answered" 200 (status afterLeft),
-    Test.equal "8 MB in one response: the length" (strlen big) (strlen (body bigWhole)),
+    Test.equal "8 MB in one response: the length" (String.len big) (String.len (body bigWhole)),
     Test.that "8 MB in one response: every byte" (body bigWhole == big),
     Test.equal "no client errors" "" (strJoin "" (L.map problem [whole, part, tail, beyond, headed, fresh, piped1, piped2, index, watch]))
   ]).

@@ -405,8 +405,9 @@ std/media (fprisc 0.20.0) removed both. What is left, and what the port hit:
 
 ## Toolchains
 
-`fpr.toml` pins FP-RISC 0.23.0. The app uses 0.23.0's live frame readout and
-std/view's piece-size and upload message helpers. std/media's CC button and std/live's `serveRoutedStatus` (the 404 pages) were in 0.22.0,
+`fpr.toml` pins FP-RISC 0.24.0, whose `String.*` functions, typed actors and
+`Live.driver` the source is written for. The app uses 0.23.0's live frame readout and
+std/view's piece-size and upload message helpers. std/media's CC button and std/live's page statuses (the 404 pages, now `Live.withStatus`) were in 0.22.0,
 and std/ed25519 and std/signkey (the key accounts) were in 0.21.0 and std/live's
 routes and std/media in 0.20.0.
 
