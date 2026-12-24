@@ -32,10 +32,11 @@ Spec = Type (FromTo Int Int | From Int | Suffix Int).
 - **Would guarantee:** that a `Spec` built anywhere, not only by
   `parseSpec`, has non-negative offsets.
 - **Caveats:** a refined field's predicate sees only its own field, so it
-  cannot state `last >= first`; that check stays in `parseSpec`. `Spec` is
-  internal to `http1.fpr` as far as this page read, but if other modules
-  build it, the field type change reaches them. The value is small, because
-  the only builder found is `parseSpec`.
+  cannot state `last >= first`; that check stays in `parseSpec`. In `src/`,
+  `parseSpec` is the builder found, but the tests build `Spec` values
+  directly: `tests/range.fpr:25-28` uses `Http1.FromTo`, `Http1.From` and
+  `Http1.Suffix`. A refined field change would reach those tests and any
+  other code that builds a `Spec`.
 
 ## 3. Sites that already use these features
 
