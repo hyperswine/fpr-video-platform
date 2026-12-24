@@ -1,0 +1,7 @@
+# Intent: the upload as src/upload.fpr does it: a piece carries its selection, and one for another
+# selection is not an answer to this request.
+# Expected: oneFileOnly VERIFIED.
+import "upload-common.srs".
+K (want F 1) ((F 1)::W) S sys --> K (want F 2) W (S (F 1) snoc) sys.  [storeFirstPiece]
+K (want F 2) ((F 2)::W) S sys --> K (full F) W (S (F 2) snoc) sys.    [storeLastPiece]
+K (want f2 P) ((f1 Q)::W) S sys --> K (want f2 P) W S sys.            [ignoreOtherSelection]

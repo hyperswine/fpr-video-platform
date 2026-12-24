@@ -1,0 +1,38 @@
+# Intent: an upload in pieces when the person picks another file while a piece is on its way.
+# What it abstracts: src/upload.fpr. The server asks for one piece at a time and appends what comes
+# back. The person may replace the file in the picker at any moment; the browser then starts a new
+# upload. A piece of the first file can still be on its way when the second upload has begun.
+# This models two pieces a file and one change of file. It follows the header of src/upload.fpr.
+# Neighbors: upload.srs (every message carries its selection's number, as the code does) and
+# upload-untagged.srs (it does not) add what the server does with a late piece.
+#
+# State: Picker Server Wire Stored sys
+#   Picker   f1 | f2                         the file in the picker
+#   Server   (want File Piece) | (full File) the piece it asked for, or the file it has whole
+#   Wire     pieces on their way to the server, oldest first: (File Piece)
+#   Stored   what the server appended so far, oldest first: (File Piece)
+import Nat.
+import "bool.srs".
+
+[] X snoc = X::[].
+(H::T) X snoc = H::(T X snoc).
+
+# the browser answers the server's request from the file now in the picker
+f1 (want f1 P) [] S sys --> f1 (want f1 P) ((f1 P)::[]) S sys.  [sendFromFirst]
+f2 (want f2 P) [] S sys --> f2 (want f2 P) ((f2 P)::[]) S sys.  [sendFromSecond]
+# the person picks another file: the server starts again, what is on the wire stays there
+f1 V W S sys --> f2 (want f2 1) W [] sys.                        [pickSecond]
+
+init = f1 (want f1 1) [] [] sys.
+
+f1 f1 same = true.
+f2 f2 same = true.
+f1 f2 same = false.
+f2 f1 same = false.
+[] F pure = true.
+((G P)::T) F pure = (G F same) (T F pure) and.
+(want F P) fileOf = F.
+(full F) fileOf = F.
+K V W S sys mixed = (S (V fileOf) pure) not.
+
+check always not mixed.  [oneFileOnly]

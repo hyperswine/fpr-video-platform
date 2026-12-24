@@ -1,0 +1,5 @@
+# Intent: the same upload if pieces did not say which selection they belong to.
+# Expected: oneFileOnly VIOLATED: a piece of the first file lands in the second file's upload.
+import "upload-common.srs".
+K (want F 1) ((G Q)::W) S sys --> K (want F 2) W (S (G Q) snoc) sys.  [storeFirstPiece]
+K (want F 2) ((G Q)::W) S sys --> K (full F) W (S (G Q) snoc) sys.    [storeLastPiece]
