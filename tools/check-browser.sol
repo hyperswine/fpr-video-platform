@@ -76,7 +76,7 @@ served serveArgs check =
     | Ok bytes -> (case baseIn (Utf8.decodeReplace bytes) of
           "" -> Err "the origin said something else: {Utf8.decodeReplace bytes}"
         | base -> (_ = print "origin at {base}"; check base)));
-  _ = Child.kill server2;
+  Child.kill server2 >>
   outcome.
 
 argv =
@@ -96,8 +96,8 @@ argv =
    _ = capture [fpr, "build", "src/main.fpr", "-o", "build/vp"];
    playback = served ["--root={root}", "--port=0", "--quiet"] (fn base -> browse base video runs);
    scratch = "build/browser-upload";
-   _ = capture ["rm", "-rf", scratch];
-   _ = capture ["mkdir", "-p", scratch];
+   _ = capture ["rm", "-rf", scratch] >>
+       capture ["mkdir", "-p", scratch];
    clip = "{scratch}/clip.mp4";
    _ = capture ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:duration=4",
      "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", clip];

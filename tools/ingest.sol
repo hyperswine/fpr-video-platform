@@ -62,8 +62,8 @@ ensureVp fpr = if present "build/vp" then Unit else buildVp fpr.
 buildVp : String -> Unit .
 buildVp fpr =
   _ = print "building build/vp with {fpr}";
-  _ = capture ["mkdir", "-p", "build"];  # fpr build does not make the output's directory
-  _ = capture [fpr, "build", "src/main.fpr", "-o", "build/vp"];
+  capture ["mkdir", "-p", "build"] >>  # fpr build does not make the output's directory
+  capture [fpr, "build", "src/main.fpr", "-o", "build/vp"] >>
   Unit.
 
 # ---- encoding ---------------------------------------------------------------------------
@@ -239,15 +239,15 @@ argv =
    seconds = wholeNumber (optionIn argv "seconds" "30");
    _ = (if seconds < 1 then error "ingest: --seconds must be at least 1" else Unit);
    work = "work";
-   _ = ensureVp (setting "FPR" "fpr");
-   _ = capture ["rm", "-rf", work];
-   _ = capture (L.append ["mkdir", "-p", "{work}/audio"] (L.map (fn r -> "{work}/{rungName r}") ladder));
-   _ = L.map announce ladder;
-   _ = print "encoding the progressive MP4 (720p, faststart)";
-   _ = encodeVideo work seconds;
-   _ = print "encoding audio (AAC-LC at 128 kbit/s) and the poster";
-   _ = ffmpeg (L.append (sound seconds) (L.append ["-vn"] (L.append aacArgs (hls "{work}/audio"))));
-   _ = ffmpeg (L.append (picture 1280 720 1) ["-frames:v", "1", "-q:v", "3", "{work}/poster.jpg"]);
+   _ = ensureVp (setting "FPR" "fpr") >>
+       capture ["rm", "-rf", work] >>
+       capture (L.append ["mkdir", "-p", "{work}/audio"] (L.map (fn r -> "{work}/{rungName r}") ladder)) >>
+       L.map announce ladder >>
+       print "encoding the progressive MP4 (720p, faststart)" >>
+       encodeVideo work seconds >>
+       print "encoding audio (AAC-LC at 128 kbit/s) and the poster" >>
+       ffmpeg (L.append (sound seconds) (L.append ["-vn"] (L.append aacArgs (hls "{work}/audio")))) >>
+       ffmpeg (L.append (picture 1280 720 1) ["-frames:v", "1", "-q:v", "3", "{work}/poster.jpg"]);
    dirs = L.append (L.map (fn r -> "{work}/{rungName r}") ladder) ["{work}/audio"];
    media = L.append (L.concatMap filesOf dirs) ["{work}/progressive.mp4", "{work}/poster.jpg"];
    _ = print "storing {L.length media} media objects";
@@ -268,7 +268,7 @@ argv =
      ("duration_ms", J.JNum (seconds * 1000)), ("state", J.JStr "ready"),
      ("manifest", J.JStr manifest), ("progressive", J.JStr (hashOf hashes "{work}/progressive.mp4")),
      ("poster", J.JStr (hashOf hashes "{work}/poster.jpg"))];
-   _ = capture ["mkdir", "-p", "{root}/videos"];
-   _ = writeNow "{root}/videos/{id}.json" (String.cat (J.pretty pointer) "\n");
+   _ = capture ["mkdir", "-p", "{root}/videos"] >>
+       writeNow "{root}/videos/{id}.json" (String.cat (J.pretty pointer) "\n");
    _ = (if L.member "--keep-work" argv then "" else capture ["rm", "-rf", work]);
    print "published {id}: manifest {manifest}\n  pointer: {root}/videos/{id}.json\n  serve it: build/vp serve --root={root}, then open http://127.0.0.1:8080/watch/{id}".
