@@ -418,3 +418,7 @@ It is served at <https://video.cswine.cloud>: `vp serve` on the mini behind
 the Linode's nginx, which caches `/o/` and `/app/` and passes `/ws` through
 with the WebSocket upgrade. `vp` is built here; it links only libSystem, so
 the mini needs no FP-RISC.
+
+## Scripting
+
+Scripts around this project (build, test, release and other tooling) are written in [Sol](https://github.com/hyperswine/fprisc), the scripting language of the FP-RISC toolchain, and run with `sol script.sol`. Write new scripts in Sol only: no new Bash or Python scripts.
