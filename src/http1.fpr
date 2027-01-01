@@ -179,7 +179,9 @@ unwrapOr o = case o of O.Some x -> x | O.None -> O.None.
 
 # ---- byte ranges (RFC 9110 14) ------------------------------------------------------
 
-Spec = Type (FromTo Int Int | From Int | Suffix Int).
+Offset = Refine (n : Int | n >= 0).
+
+Spec = Type (FromTo Offset Offset | From Offset | Suffix Offset).
 
 # a Range header this origin understands (unit "bytes"), or None
 parseRange : String -> O.Option (List Spec) .
@@ -199,11 +201,12 @@ parseSpec t =
   else
     a = S.left dash t;
     b = S.dropLeft (dash + 1) t;
-    if a == "" then (case digits b of O.Some n -> O.Some (Suffix n) | O.None -> O.None)
+    if a == "" then (case digits b of O.Some n -> if n >= 0 then O.Some (Suffix n) else O.None | O.None -> O.None)
     else case digits a of
       O.None -> O.None
     | O.Some first ->
-        if b == "" then O.Some (From first)
+        if first < 0 then O.None
+        else if b == "" then O.Some (From first)
         else case digits b of
           O.Some last -> if last >= first then O.Some (FromTo first last) else O.None
         | O.None -> O.None.

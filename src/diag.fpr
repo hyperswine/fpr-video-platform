@@ -40,6 +40,7 @@ G = use "std/view".
 LJ = use "std/livejs".
 Clock = use "std/clock".
 S = use "std/string".
+twoDigits n = S.padLeft 2 "0" (str n).
 L = use "std/list".
 O = use "std/option".
 
@@ -72,7 +73,7 @@ timeOfDay : Int -> String .
 timeOfDay secs =
   l = Clock.local secs;
   rem = l - ((if l >= 0 then l else l - 86399) / 86400) * 86400;
-  "{Clock.two (rem / 3600)}:{Clock.two ((rem % 3600) / 60)}:{Clock.two (rem % 60)}".
+  "{twoDigits (rem / 3600)}:{twoDigits ((rem % 3600) / 60)}:{twoDigits (rem % 60)}".
 
 pageText : Pages.Page -> String .
 pageText page = case page of

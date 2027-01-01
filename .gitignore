@@ -5,3 +5,4 @@ data/
 # ffmpeg's working files for an ingest
 work/
 node_modules/
+NOTES.txt
