@@ -98,6 +98,7 @@ P = use "std/path".
 Proc = use "std/proc".
 Abr = use "abr".
 Machine = use "machine".
+PS = use "playstate".
 Pages = use "pages".
 Serve = use "serve".
 Catalogue = use "catalogue".
@@ -113,8 +114,8 @@ S = use "std/string".
 O = use "std/option".
 
 # what a session shows and who it is: its page, whether it has counted a play
-# there, the player's last state and a seek waiting for it to begin (-1:
-# none); the account (its handle, twice: as the account and as the name shown;
+# there, the player's last state and a seek waiting for it to begin;
+# the account (its handle, twice: as the account and as the name shown;
 # "" when signed out), the page's public key ("" none), the challenge out
 # ("" none), the name being signed up ("" none), the account pages' notice,
 # whether it is kept across the next move (carry) and whether a key or a
@@ -126,7 +127,7 @@ O = use "std/option".
 # of the last comment or like; whether the diagnostics panel is open, and
 # its steps (diag.fpr: when, who started it, what, what the turn did, the
 # turn's time in µs), newest first
-Seen = Record { screenUrl : String, page : Pages.Page, counted : Bool, state : String, seek : Int,
+Seen = Record { screenUrl : String, page : Pages.Page, counted : Bool, state : PS.Player, seek : O.Option Int,
   user : String, name : String, key : String, challenge : String, registering : String, notice : String, carry : Bool, pending : Bool,
   staged : Int, stagedName : String, note : String,
   receiving : Int, recvSelection : Int, recvName : String, recvSize : Int, recvGot : Int, recvBusy : Bool,
@@ -138,8 +139,8 @@ Seen = Record { screenUrl : String, page : Pages.Page, counted : Bool, state : S
 # "transcribe"), whose, the title, video ID, description and tags, the state
 # ("queued", "processing", "done", "failed"), the detail (the stage, or why it
 # failed), when it was queued and when it started processing
-Job = Record { key : Int, kind : String, account : String, uploader : String, title : String, id : String,
-  description : String, tags : List String, state : String, detail : String, queued : Int, started : Int }.
+Job = Record { key : Int, kind : PS.JobKind, account : String, uploader : String, title : String, id : String,
+  description : String, tags : List String, state : PS.JobState, detail : String, queued : Int, started : Int }.
 
 codec = Pages.codec.
 
@@ -149,7 +150,7 @@ rescanMs = 5000.
 firstComments = 20.
 
 fresh : Seen .
-fresh = { screenUrl = "/", page = Pages.Index "new" 1, counted = False, state = "", seek = 0 - 1,
+fresh = { screenUrl = "/", page = Pages.Index "new" 1, counted = False, state = PS.Idle, seek = O.None,
  user = "", name = "", key = "", challenge = "", registering = "", notice = "", carry = False, pending = False, staged = 0, stagedName = "", note = "", receiving = 0, recvSelection = 0, recvName = "", recvSize = 0, recvGot = 0, recvBusy = False,
   fName = "", fTags = "", fETags = "", q = "", editing = "", retiring = "",
   heard = False, moveOn = False, more = firstComments, talkNote = "", diag = False, steps = Nil }.
@@ -181,21 +182,21 @@ heard cfg sid id state m =
   case v.page of
     Pages.Watch here -> if here != id then (m, Nil)
       else
-        play = state == "Playing" and not v.counted;
+        play = state == PS.Playing and not v.counted;
         counted = (if play then [logLine cfg 0 (Social.playLine id)] else Nil);
-        v2 = { v | state = state, counted = v.counted or state == "Playing" };
-        begun = state == "Buffering" or state == "Playing" or state == "Paused";
-        if v.seek >= 0 and begun then (put sid { v2 | seek = 0 - 1 } m, Live.Emit sid "media" (Media.order id (Media.SeekTo v.seek)) :: counted)
-        else (put sid v2 m, counted)
+        v2 = { v | state = state, counted = v.counted or state == PS.Playing };
+        (case PS.ready state v.seek of
+          O.Some ms -> (put sid { v2 | seek = O.None } m, Live.Emit sid "media" (Media.order id (Media.SeekTo ms)) :: counted)
+        | O.None -> (put sid v2 m, counted))
   | _ -> (m, Nil).
 
 # a transcript line pressed: seek there, or play first and seek once it begins
 jump sid id ms m =
   v = seenOf sid m;
-  idle = v.state == "" or v.state == "Idle" or v.state == "Error";
+  idle = PS.idle v.state;
   case v.page of
-    Pages.Watch here -> if here != id then (m, Nil)
-      else if idle then (put sid { v | seek = ms } m, [Live.Emit sid "media" (Media.order id Media.Play)])
+    Pages.Watch here -> if here != id or ms < 0 then (m, Nil)
+      else if idle then (put sid { v | seek = O.Some ms } m, [Live.Emit sid "media" (Media.order id Media.Play)])
       else (m, [Live.Emit sid "media" (Media.order id (Media.SeekTo ms))])
   | _ -> (m, Nil).
 
@@ -214,7 +215,7 @@ cleanUp root key = Live.Run (fn u ->
 arrive sid url m =
   v = seenOf sid m;
   page = Pages.pageAt url;
-  v2 = { v | screenUrl = url, page = page, counted = False, state = "", seek = (case page of Pages.Watch _ -> Pages.startOf url | _ -> 0 - 1),
+  v2 = { v | screenUrl = url, page = page, counted = False, state = PS.Idle, seek = (case page of Pages.Watch _ -> PS.pending (Pages.startOf url) | _ -> O.None),
     editing = "", retiring = "", notice = (if v.pending or v.carry then v.notice else ""), carry = False,
     moveOn = False, more = firstComments, talkNote = "" };
   case page of
@@ -421,11 +422,11 @@ pieceKept cfg sid key at n why m =
           [Upload.askPiece sid v.recvSelection got]).
 
 # is a video ID in use: a video, a pointer on disk, or a job's
-taken cfg m id = L.any (fn e -> e.id == id) m.videos or L.any (fn j -> j.kind == "ingest" and j.id == id and j.state != "failed") m.jobs
+taken cfg m id = L.any (fn e -> e.id == id) m.videos or L.any (fn j -> j.kind == PS.Ingest and j.id == id and j.state != PS.Failed) m.jobs
   or F.exists (Catalogue.pointerPath cfg.root id).
 
 # the uploads an account started in the last 24 hours
-uploadsToday account now m = L.count (fn j -> j.kind == "ingest" and j.account == account and j.queued > now - 86400) m.jobs.
+uploadsToday account now m = L.count (fn j -> j.kind == PS.Ingest and j.account == account and j.queued > now - 86400) m.jobs.
 
 upload cfg sid title0 desc0 m =
   v = seenOf sid m;
@@ -442,34 +443,34 @@ upload cfg sid title0 desc0 m =
   else case Ingest.tagsOf v.fTags of
     Err why -> (put sid { v | note = why } m, Nil)
   | Ok tags ->
-      job = { key = v.staged, kind = "ingest", account = v.user, uploader = v.name, title = title,
+      job = { key = v.staged, kind = PS.Ingest, account = v.user, uploader = v.name, title = title,
               id = Ingest.uniqueId (taken cfg m) title, description = desc, tags = tags,
-              state = "queued", detail = "", queued = now, started = 0 };
+              state = PS.Queued, detail = "", queued = now, started = 0 };
       (m2, cmds) = startNext cfg (put sid { v | staged = 0, stagedName = "", note = "" } { m | jobs = L.append m.jobs [job] });
       (m2, Live.setClient sid (Pages.details3 "" "" "") :: cmds).
 
 setJob key f m = { m | jobs = L.map (fn j -> if j.key == key then f j else j) m.jobs }.
 
 # a transcript job for a video
-transcriptJob m entryId account uploader title = { key = m.nextKey, kind = "transcribe", account = account, uploader = uploader,
-  title = title, id = entryId, description = "", tags = Nil, state = "queued", detail = "", queued = Clock.now Unit, started = 0 }.
+transcriptJob m entryId account uploader title = { key = m.nextKey, kind = PS.Transcribe, account = account, uploader = uploader,
+  title = title, id = entryId, description = "", tags = Nil, state = PS.Queued, detail = "", queued = Clock.now Unit, started = 0 }.
 
 queueTranscript cfg id account uploader title m =
-  if cfg.whisper == "" or L.any (fn j -> j.kind == "transcribe" and j.id == id and (j.state == "queued" or j.state == "processing")) m.jobs then m
+  if cfg.whisper == "" or L.any (fn j -> j.kind == PS.Transcribe and j.id == id and (j.state == PS.Queued or j.state == PS.Processing)) m.jobs then m
   else { m | jobs = L.append m.jobs [transcriptJob m id account uploader title], nextKey = m.nextKey + 1 }.
 
 # start the oldest queued job when none is processing
 startNext cfg m =
-  if L.any (fn j -> j.state == "processing") m.jobs then (m, Nil)
-  else case L.find (fn j -> j.state == "queued") m.jobs of
+  if L.any (fn j -> j.state == PS.Processing) m.jobs then (m, Nil)
+  else case L.find (fn j -> j.state == PS.Queued) m.jobs of
     O.None -> (m, Nil)
-  | O.Some j -> (setJob j.key (fn x -> { x | state = "processing", detail = "starting", started = Clock.now Unit }) m,
+  | O.Some j -> (setJob j.key (fn x -> { x | state = PS.Processing, detail = "starting", started = Clock.now Unit }) m,
       [Live.Run (fn u -> Pages.Launched j.key (launch cfg j))]).
 
 # the job's process in the background: the shell starts it and returns at once
 launch cfg j =
   status = tmpFile cfg.root j.key "status";
-  command = (if j.kind == "transcribe" then
+  command = (if j.kind == PS.Transcribe then
       L.concat [[cfg.vp, "transcribe", "--root={cfg.root}", "--whisper={cfg.whisper}", "--model={cfg.whisperModel}",
         "--ffmpeg={cfg.ffmpeg}", "--limit-s={cfg.ingestLimitS}", "--status={status}", "--force"],
         (if cfg.vadModel == "" then Nil else ["--vad-model={cfg.vadModel}"]), ["--", j.id]]
@@ -485,30 +486,30 @@ launch cfg j =
 
 launched cfg key why m =
   if why == "" then (m, Nil)
-  else finish cfg key "failed" why m.
+  else finish cfg key PS.Failed why m.
 
 finish cfg key state detail m =
   job = L.find (fn j -> j.key == key) m.jobs;
   m1 = setJob key (fn x -> { x | state = state, detail = detail }) m;
   m2 = (case job of
-      O.Some j -> if state == "done" and j.kind == "ingest" then queueTranscript cfg j.id j.account j.uploader j.title m1 else m1
+      O.Some j -> if state == PS.Done and j.kind == PS.Ingest then queueTranscript cfg j.id j.account j.uploader j.title m1 else m1
     | O.None -> m1);
   (m3, cmds) = startNext cfg m2;
-  (m3, L.append (cleanUp cfg.root key :: (if state == "done" then [rescan cfg] else Nil)) cmds).
+  (m3, L.append (cleanUp cfg.root key :: (if state == PS.Done then [rescan cfg] else Nil)) cmds).
 
 rescan cfg = Live.Run (fn u -> Pages.Scanned (Catalogue.read cfg.root)).
 
 poll cfg m =
   now = Clock.now Unit;
-  case L.find (fn j -> j.state == "processing") m.jobs of
+  case L.find (fn j -> j.state == PS.Processing) m.jobs of
     O.None -> (m, Nil)
   | O.Some j ->
-      if now - j.started > cfg.ingestLimitS + 60 then finish cfg j.key "failed" "it took longer than {cfg.ingestLimitS} s" m
+      if now - j.started > cfg.ingestLimitS + 60 then finish cfg j.key PS.Failed "it took longer than {cfg.ingestLimitS} s" m
       else (m, [Live.Run (fn u -> Pages.Polled j.key (case F.readText (tmpFile cfg.root j.key "status") of Ok t -> S.trim t | Err _ -> ""))]).
 
 polled cfg key status m =
-  if S.startsWith "done " status then finish cfg key "done" "" m
-  else if S.startsWith "failed " status then finish cfg key "failed" (S.dropLeft 7 status) m
+  if S.startsWith "done " status then finish cfg key PS.Done "" m
+  else if S.startsWith "failed " status then finish cfg key PS.Failed (S.dropLeft 7 status) m
   else if S.startsWith "stage " status then (setJob key (fn x -> { x | detail = S.dropLeft 6 status }) m, Nil)
   else (m, Nil).
 
@@ -634,7 +635,7 @@ stepped s msg before us cmds m =
 
 handle cfg sid msg m = case msg of
     Pages.Arrive url -> arrive sid url m
-  | Pages.Saw id state -> heard cfg sid id state m
+  | Pages.Saw id state -> (case PS.parse state of O.Some player -> heard cfg sid id player m | O.None -> (m, Nil))
   | Pages.Mirror c -> mirror sid c m
   | Pages.Register name -> register cfg sid name m
   | Pages.KeyFound pub -> found cfg sid pub m
@@ -676,8 +677,8 @@ driver cfg msg m = case msg of
 
 # this account's jobs as the upload page shows them
 jobsOf account m = L.map (fn j ->
-    ahead = L.count (fn o -> o.key < j.key and (o.state == "queued" or o.state == "processing")) m.jobs;
-    (j.kind, j.title, j.id, j.state, j.detail, ahead))
+    ahead = L.count (fn o -> o.key < j.key and (o.state == PS.Queued or o.state == PS.Processing)) m.jobs;
+    (PS.kindText j.kind, j.title, j.id, PS.stateText j.state, j.detail, ahead))
   (L.filter (fn j -> j.account == account) m.jobs).
 
 # the other videos a watch page lists: the newest, at most 12
@@ -706,7 +707,7 @@ project cfg sid m =
     | _ -> "nothing to compute for this page");
   { screenUrl = v.screenUrl, page = v.page, videos = m.videos, who = v.name, user = v.user, notice = v.notice,
     note = v.note, jobs = (if v.user == "" then Nil else jobsOf v.user m), maxMb = cfg.maxUpload / 1000000,
-    plays = m.social.plays, editing = v.editing, retiring = v.retiring, seek = v.seek,
+    plays = m.social.plays, editing = v.editing, retiring = v.retiring, seek = O.withDefault (0 - 1) v.seek,
     listed = listed, total = total,
     social = (case v.page of Pages.Index _ _ -> m.social | _ -> Social.empty),
     talk = (if watching == "" then { liked = False, likes = 0, comments = Nil, more = v.more, now = m.now, note = "", checking = checking }
@@ -714,7 +715,7 @@ project cfg sid m =
         likes = Social.likeCount watching m.social.likes, comments = comments,
         more = v.more, now = m.now, note = v.talkNote, checking = checking }),
     others = (if watching == "" then Nil else othersOf watching m),
-    pendingTranscript = watching != "" and L.any (fn j -> j.kind == "transcribe" and j.id == watching and (j.state == "queued" or j.state == "processing")) m.jobs,
+    pendingTranscript = watching != "" and L.any (fn j -> j.kind == PS.Transcribe and j.id == watching and (j.state == PS.Queued or j.state == PS.Processing)) m.jobs,
     found = found,
     q = v.q, registration = cfg.registration, checking = checking,
     sid = sid, diag = v.diag, steps = (if v.diag then v.steps else Nil), work = (if v.diag then work else ""), workUs = (if v.diag then workUs else 0) }.
@@ -772,7 +773,7 @@ engineFor most = { Media.engine | machine = Machine.table, abr = Abr.rule most,
   report = Media.reportWith codec (fn id state -> Pages.Saw id state) Nil }.
 
 subs m = L.append [Live.Every rescanMs Pages.Rescan, Live.SyncClientState 300 (Pages.Mirror Pages.acct)]
-  (if L.any (fn j -> j.state == "processing") m.jobs then [Live.Every 1000 Pages.Poll] else Nil).
+  (if L.any (fn j -> j.state == PS.Processing) m.jobs then [Live.Every 1000 Pages.Poll] else Nil).
 
 # the transcript jobs to queue at start: every video whose pointer has no
 # transcript state, oldest first

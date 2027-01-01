@@ -1,0 +1,25 @@
+profile extbase.
+# Intent: decode player reports once and keep display strings out of job transitions.
+O = use "std/option".
+Player = Type (Idle | LoadingManifest | Buffering | Playing | Paused | Stalled | Seeking | Ended | PlaybackError).
+JobKind = Type (Ingest | Transcribe).
+JobState = Type (Queued | Processing | Done | Failed).
+parse "Idle" = O.Some Idle.
+parse "LoadingManifest" = O.Some LoadingManifest.
+parse "Buffering" = O.Some Buffering.
+parse "Playing" = O.Some Playing.
+parse "Paused" = O.Some Paused.
+parse "Stalled" = O.Some Stalled.
+parse "Seeking" = O.Some Seeking.
+parse "Ended" = O.Some Ended.
+parse "Error" = O.Some PlaybackError.
+parse _ = O.None.
+pending ms = if ms < 0 then O.None else O.Some ms.
+ready state seek = if state == Buffering or state == Playing or state == Paused then seek else O.None.
+idle state = state == Idle or state == PlaybackError.
+kindText Ingest = "ingest".
+kindText Transcribe = "transcribe".
+stateText Queued = "queued".
+stateText Processing = "processing".
+stateText Done = "done".
+stateText Failed = "failed".

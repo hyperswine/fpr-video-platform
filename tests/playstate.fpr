@@ -1,0 +1,20 @@
+profile extbase.
+# Intent: keep the player table, job labels and pending seeks compatible.
+P = use "../src/playstate".
+M = use "../src/machine".
+O = use "std/option".
+L = use "std/list".
+Test = use "std/test".
+machine = M.table.
+known s = P.parse s != O.None.
+main = Test.run [
+  Test.that "all transitions decode" (L.all (fn t -> case t of (a, _, b) -> known a and known b) machine.moves),
+  Test.equal "error can restart" (O.Some P.PlaybackError) (P.parse machine.error),
+  Test.that "unknown reports ignored" (not (known "playing")),
+  Test.that "restart states" (P.idle P.Idle and P.idle P.PlaybackError and not (P.idle P.Paused)),
+  Test.equal "negative means absent" O.None (P.pending (0 - 1)),
+  Test.equal "zero survives" (O.Some 0) (P.ready P.Buffering (P.pending 0)),
+  Test.equal "still loading" O.None (P.ready P.LoadingManifest (P.pending 42)),
+  Test.equal "consumed" O.None (P.ready P.Playing O.None),
+  Test.equal "job labels" ["ingest","transcribe"] (L.map P.kindText [P.Ingest,P.Transcribe]),
+  Test.equal "state labels" ["queued","processing","done","failed"] (L.map P.stateText [P.Queued,P.Processing,P.Done,P.Failed])].
